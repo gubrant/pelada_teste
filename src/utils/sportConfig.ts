@@ -1,5 +1,23 @@
 export type SportType = 'futsal' | 'society' | 'campo';
 
+export type SkillKey = 'habilidade' | 'preparoFisico' | 'defesa' | 'ataque' | 'chute';
+
+export const PLAYER_SKILL_LABELS: Record<SkillKey, string> = {
+  habilidade: 'Drible',
+  preparoFisico: 'Condicionamento Físico',
+  defesa: 'Capacidade de defesa',
+  ataque: 'Capacidade de ataque',
+  chute: 'Potência do chute',
+};
+
+export const PLAYER_SKILL_FIELDS: { key: SkillKey; label: string }[] = [
+  { key: 'habilidade', label: PLAYER_SKILL_LABELS.habilidade },
+  { key: 'preparoFisico', label: PLAYER_SKILL_LABELS.preparoFisico },
+  { key: 'defesa', label: PLAYER_SKILL_LABELS.defesa },
+  { key: 'ataque', label: PLAYER_SKILL_LABELS.ataque },
+  { key: 'chute', label: PLAYER_SKILL_LABELS.chute },
+];
+
 export interface SportDefinition {
   id: SportType;
   label: string;
@@ -13,13 +31,7 @@ export interface SportDefinition {
   defaultPosition: string;
   playStyles: string[];
   defaultPlayStyle: string;
-  skillLabels: {
-    habilidade: string;
-    preparoFisico: string;
-    chute: string;
-    defesa: string;
-    ataque: string;
-  };
+  skillLabels: Record<SkillKey, string>;
 }
 
 export const SPORT_CONFIGS: Record<SportType, SportDefinition> = {
@@ -42,13 +54,7 @@ export const SPORT_CONFIGS: Record<SportType, SportDefinition> = {
       'Goleiro / Saída com os pés',
     ],
     defaultPlayStyle: 'Ala veloz / 1x1',
-    skillLabels: {
-      habilidade: 'Controle em espaço curto',
-      preparoFisico: 'Explosão e fôlego',
-      chute: 'Chute de quadra / Bico',
-      defesa: 'Marcação e cobertura',
-      ataque: 'Finalização e passe rápido',
-    },
+    skillLabels: { ...PLAYER_SKILL_LABELS },
   },
   society: {
     id: 'society',
@@ -76,13 +82,7 @@ export const SPORT_CONFIGS: Record<SportType, SportDefinition> = {
       'Goleiro seguro',
     ],
     defaultPlayStyle: 'Box-to-box (ida e volta)',
-    skillLabels: {
-      habilidade: 'Domínio no sintético',
-      preparoFisico: 'Resistência e ritmo',
-      chute: 'Chute de média distância',
-      defesa: 'Marcação e recomposição',
-      ataque: 'Finalização e infiltração',
-    },
+    skillLabels: { ...PLAYER_SKILL_LABELS },
   },
   campo: {
     id: 'campo',
@@ -112,13 +112,7 @@ export const SPORT_CONFIGS: Record<SportType, SportDefinition> = {
       'Lateral apoiador',
     ],
     defaultPlayStyle: 'Armador / Passe longo',
-    skillLabels: {
-      habilidade: 'Passe longo e visão',
-      preparoFisico: 'Resistência (campo aberto)',
-      chute: 'Finalização e bola parada',
-      defesa: 'Desarme e posicionamento',
-      ataque: 'Velocidade e criação',
-    },
+    skillLabels: { ...PLAYER_SKILL_LABELS },
   },
 };
 

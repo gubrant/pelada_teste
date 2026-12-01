@@ -29,8 +29,10 @@ import {
   createSessionToken,
   hashActionPassword,
   isValidSixCharPassword,
+  SESSION_TTL_MS,
+  type SignedUserSnapshot,
   verifyActionPassword,
-  verifySessionToken,
+  verifySessionTokenPayload,
 } from './security.ts';
 import {
   type AppDatabase,
@@ -137,13 +139,174 @@ function matchesUserLogin(user: StoredUser, normalizedTarget: string): boolean {
   return false;
 }
 
-function getActorId(req: Request): string {
-  const authHeader = req.header('authorization');
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    return '';
+const SESSION_COOKIE_NAME = 'ql_session';
+
+function parseCookies(req: Request): Record<string, string> {
+  const raw = req.headers.cookie;
+  if (!raw || typeof raw !== 'string') return {};
+  const result: Record<string, string> = {};
+  for (const part of raw.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (!key) continue;
+    try {
+      result[key] = decodeURIComponent(val);
+    } catch {
+      result[key] = val;
+    }
   }
-  const token = authHeader.slice(7).trim();
-  return verifySessionToken(token) || '';
+  return result;
+}
+
+function getAuthTokenFromReq(req: Request): string {
+  const authHeader = req.header('authorization');
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    const bearer = authHeader.slice(7).trim();
+    if (bearer) return bearer;
+  }
+  const cookies = parseCookies(req);
+  return cookies[SESSION_COOKIE_NAME] || '';
+}
+
+function isHttpsRequest(req: Request): boolean {
+  if (req.secure) return true;
+  const proto = req.header('x-forwarded-proto');
+  return typeof proto === 'string' && proto.split(',')[0].trim() === 'https';
+}
+
+function setSessionCookie(req: Request, res: Response, token: string): void {
+  const maxAge = Math.floor(SESSION_TTL_MS / 1000);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+    `Max-Age=${maxAge}`,
+  ];
+  if (isHttpsRequest(req)) {
+    parts.push('Secure');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function clearSessionCookie(req: Request, res: Response): void {
+  const parts = [
+    `${SESSION_COOKIE_NAME}=`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+    'Max-Age=0',
+  ];
+  if (isHttpsRequest(req)) {
+    parts.push('Secure');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function toSignedSnapshot(user: StoredUser): SignedUserSnapshot {
+  return {
+    id: user.id,
+    name: user.name,
+    username: user.username,
+    phone: normalizePhone(user.phone || ''),
+    role: user.role,
+    avatarUrl:
+      user.avatarUrl && user.avatarUrl.length <= 256 ? user.avatarUrl : '',
+    address: user.address || '',
+    dominantFoot: VALID_FEET.includes(user.dominantFoot)
+      ? user.dominantFoot
+      : 'Destro',
+    preferredPosition: user.preferredPosition || 'Ala Direito',
+    playStyle: user.playStyle || 'Ala veloz / 1x1',
+    health: {
+      emergencyContact: user.health?.emergencyContact || '',
+      healthPlan: user.health?.healthPlan || 'Não informado',
+      bloodType: user.health?.bloodType || 'Não informado',
+      healthIssues: user.health?.healthIssues || 'Nenhum',
+      continuousMedication: user.health?.continuousMedication || 'Nenhum',
+    },
+    selfSkills: { ...user.selfSkills },
+    adminSkills: { ...user.adminSkills },
+    finalRating: user.finalRating,
+    profileCompleted: Boolean(user.profileCompleted),
+    createdAt: user.createdAt,
+  };
+}
+
+function hydrateUserFromSessionIfMissing(
+  db: AppDatabase,
+  userId: string,
+  snapshot?: SignedUserSnapshot,
+): void {
+  if (!snapshot || snapshot.id !== userId) return;
+  if (db.users.some((u) => u.id === userId)) return;
+
+  const fallbackSkills: SkillRatings = {
+    habilidade: 7,
+    preparoFisico: 7,
+    chute: 7,
+    defesa: 7,
+    ataque: 7,
+  };
+  const selfSkills = normalizeSkills(snapshot.selfSkills, fallbackSkills);
+  const adminSkills = normalizeSkills(snapshot.adminSkills, selfSkills);
+  const restored: StoredUser = {
+    id: userId,
+    name: typeof snapshot.name === 'string' && snapshot.name.trim() ? snapshot.name.trim() : 'Peladeiro',
+    username: typeof snapshot.username === 'string' ? snapshot.username : undefined,
+    phone: normalizePhone(snapshot.phone || ''),
+    role:
+      snapshot.role === 'owner' || snapshot.role === 'admin'
+        ? snapshot.role
+        : 'player',
+    approvalStatus: 'approved',
+    active: true,
+    avatarUrl: typeof snapshot.avatarUrl === 'string' ? snapshot.avatarUrl : '',
+    address: typeof snapshot.address === 'string' ? snapshot.address : '',
+    dominantFoot: VALID_FEET.includes(snapshot.dominantFoot as DominantFoot)
+      ? (snapshot.dominantFoot as DominantFoot)
+      : 'Destro',
+    preferredPosition:
+      typeof snapshot.preferredPosition === 'string' && snapshot.preferredPosition.trim()
+        ? snapshot.preferredPosition
+        : 'Ala Direito',
+    playStyle:
+      typeof snapshot.playStyle === 'string' && snapshot.playStyle.trim()
+        ? snapshot.playStyle
+        : 'Ala veloz / 1x1',
+    health: {
+      emergencyContact: snapshot.health?.emergencyContact || '',
+      healthPlan: snapshot.health?.healthPlan || 'Não informado',
+      bloodType: VALID_BLOOD_TYPES.includes(snapshot.health?.bloodType as BloodType)
+        ? (snapshot.health.bloodType as BloodType)
+        : 'Não informado',
+      healthIssues: snapshot.health?.healthIssues || 'Nenhum',
+      continuousMedication: snapshot.health?.continuousMedication || 'Nenhum',
+    },
+    selfSkills,
+    adminSkills,
+    finalRating: computeFinalRating(adminSkills),
+    adminReviewed: false,
+    profileCompleted: Boolean(snapshot.profileCompleted),
+    createdAt: snapshot.createdAt || new Date().toISOString(),
+  };
+
+  db.users.push(restored);
+  saveDb(db);
+}
+
+function getActorId(req: Request, dbOverride?: AppDatabase): string {
+  const token = getAuthTokenFromReq(req);
+  if (!token) return '';
+  const verified = verifySessionTokenPayload(token);
+  if (!verified) return '';
+  if (verified.snapshot) {
+    const db = dbOverride || getDb();
+    hydrateUserFromSessionIfMissing(db, verified.sub, verified.snapshot);
+  }
+  return verified.sub;
 }
 
 function requireAuthUser(
@@ -153,7 +316,7 @@ function requireAuthUser(
   options: { requireCompletedProfile?: boolean } = {},
 ): StoredUser | null {
   const { requireCompletedProfile = true } = options;
-  const actorId = getActorId(req);
+  const actorId = getActorId(req, db);
   if (!actorId) {
     res.status(401).json({
       error: 'Faça login com seu nome e senha de 6 caracteres para continuar.',
@@ -609,7 +772,8 @@ export function createApp() {
     db.users.push(newUser);
     saveDb(db);
 
-    const token = createSessionToken(newUser.id);
+    const token = createSessionToken(newUser.id, toSignedSnapshot(newUser));
+    setSessionCookie(req, res, token);
     res.status(201).json({ token, user: sanitizeUser(newUser) });
   });
 
@@ -658,7 +822,8 @@ export function createApp() {
       return;
     }
 
-    const token = createSessionToken(user.id);
+    const token = createSessionToken(user.id, toSignedSnapshot(user));
+    setSessionCookie(req, res, token);
     res.json({ token, user: sanitizeUser(user) });
   });
 
@@ -704,15 +869,23 @@ export function createApp() {
     user.passwordSalt = salt;
     saveDb(db);
 
-    const token = createSessionToken(user.id);
+    const token = createSessionToken(user.id, toSignedSnapshot(user));
+    setSessionCookie(req, res, token);
     res.json({ token, user: sanitizeUser(user) });
+  });
+
+  app.post('/api/auth/logout', (req, res) => {
+    clearSessionCookie(req, res);
+    res.json({ ok: true });
   });
 
   app.get('/api/auth/me', (req, res) => {
     const db = getDb();
     const user = requireAuthUser(db, req, res, { requireCompletedProfile: false });
     if (!user) return;
-    res.json({ user: sanitizeUser(user) });
+    const token = createSessionToken(user.id, toSignedSnapshot(user));
+    setSessionCookie(req, res, token);
+    res.json({ token, user: sanitizeUser(user) });
   });
 
   app.put('/api/auth/profile', (req, res) => {
@@ -829,7 +1002,9 @@ export function createApp() {
     user.profileCompleted = true;
 
     saveDb(db);
-    res.json({ user: sanitizeUser(user) });
+    const token = createSessionToken(user.id, toSignedSnapshot(user));
+    setSessionCookie(req, res, token);
+    res.json({ token, user: sanitizeUser(user) });
   });
 
   // ==========================================
@@ -955,6 +1130,7 @@ export function createApp() {
     res.status(201).json({
       group: sanitizeGroup(newGroup),
       summary,
+      workspace: buildGroupWorkspace(db, newGroup),
       actor: sanitizeUser(creator),
     });
   });
@@ -2017,7 +2193,10 @@ export function createApp() {
 
     db.peladas.unshift(newPelada);
     saveDb(db);
-    res.status(201).json({ pelada: newPelada });
+    res.status(201).json({
+      pelada: newPelada,
+      workspace: buildGroupWorkspace(db, group),
+    });
   });
 
   app.delete('/api/groups/:groupId/peladas/:peladaId', (req, res) => {

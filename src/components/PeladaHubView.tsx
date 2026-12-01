@@ -30,6 +30,7 @@ import {
   SPORT_TYPES,
   getSportConfig,
 } from '../utils/sportConfig';
+import { SkillSlidersInput } from './SkillSlidersInput';
 
 const FEET: DominantFoot[] = ['Destro', 'Canhoto', 'Ambidestro'];
 
@@ -475,37 +476,16 @@ export function PeladaHubView({
                 </select>
               </div>
 
-              <div className="space-y-2 pt-2 border-t border-slate-200">
+              <div className="space-y-2.5 pt-2 border-t border-slate-200">
                 <p className="text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5">
                   <Sliders className="w-3.5 h-3.5 text-emerald-700" />
                   <span>Autoavaliação para {joinSportCfg.label} (1 a 10):</span>
                 </p>
-                {(
-                  Object.keys(joinSportCfg.skillLabels) as (keyof SkillRatings)[]
-                ).map((key) => (
-                  <div key={key} className="flex items-center justify-between gap-3">
-                    <label className="text-xs text-slate-700 flex-1">
-                      {joinSportCfg.skillLabels[key]}
-                    </label>
-                    <input
-                      type="range"
-                      min={1}
-                      max={10}
-                      step={1}
-                      value={joinSkills[key]}
-                      onChange={(e) =>
-                        setJoinSkills((prev) => ({
-                          ...prev,
-                          [key]: Number(e.target.value),
-                        }))
-                      }
-                      className="w-28 accent-emerald-700"
-                    />
-                    <span className="w-6 text-right font-mono tabular-nums text-xs font-bold text-slate-900">
-                      {joinSkills[key]}
-                    </span>
-                  </div>
-                ))}
+                <SkillSlidersInput
+                  values={joinSkills}
+                  onChange={setJoinSkills}
+                  accent="emerald"
+                />
               </div>
 
               {joinError && (

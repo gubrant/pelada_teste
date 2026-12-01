@@ -17,6 +17,7 @@ import type {
 import { compressImageFile } from '../utils/api';
 import { formatPhoneBR, isValidPhone, maskPhoneInput, normalizePhone } from '../utils/phone';
 import { getSportConfig } from '../utils/sportConfig';
+import { SkillSlidersInput } from './SkillSlidersInput';
 
 const FEET: DominantFoot[] = ['Destro', 'Canhoto', 'Ambidestro'];
 
@@ -116,14 +117,6 @@ export function PlayerRegistrationForm({
   const [inviteNote, setInviteNote] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-
-  const skillFields: { key: keyof SkillRatings; label: string }[] = [
-    { key: 'habilidade', label: sportCfg.skillLabels.habilidade },
-    { key: 'preparoFisico', label: sportCfg.skillLabels.preparoFisico },
-    { key: 'chute', label: sportCfg.skillLabels.chute },
-    { key: 'defesa', label: sportCfg.skillLabels.defesa },
-    { key: 'ataque', label: sportCfg.skillLabels.ataque },
-  ];
 
   async function handleAvatarUpload(file: File | undefined) {
     if (!file) return;
@@ -422,30 +415,11 @@ export function PlayerRegistrationForm({
           <span>3. Autoavaliação Técnica (1 a 10)</span>
         </div>
 
-        <div className="space-y-2">
-          {skillFields.map(({ key, label }) => (
-            <div key={key} className="flex items-center justify-between gap-3">
-              <label className="text-xs text-slate-700 flex-1">{label}</label>
-              <input
-                type="range"
-                min={1}
-                max={10}
-                step={1}
-                value={selfSkills[key]}
-                onChange={(e) =>
-                  setSelfSkills((prev) => ({
-                    ...prev,
-                    [key]: Number(e.target.value),
-                  }))
-                }
-                className="w-28 sm:w-36 accent-emerald-700"
-              />
-              <span className="w-7 text-right font-mono tabular-nums text-xs font-bold text-slate-900">
-                {selfSkills[key]}
-              </span>
-            </div>
-          ))}
-        </div>
+        <SkillSlidersInput
+          values={selfSkills}
+          onChange={setSelfSkills}
+          accent="emerald"
+        />
       </div>
 
       {mode === 'invite' && (

@@ -35,6 +35,7 @@ import {
   PlayerRegistrationForm,
   type FichaSubmitPayload,
 } from './PlayerRegistrationForm';
+import { SkillSlidersInput } from './SkillSlidersInput';
 
 const FEET: DominantFoot[] = ['Destro', 'Canhoto', 'Ambidestro'];
 
@@ -104,13 +105,6 @@ export function PlayersView({
   onConsumeInitialInvite,
 }: PlayersViewProps) {
   const sportCfg = getSportConfig(activeGroup.sportType);
-  const skillFields: { key: keyof SkillRatings; label: string }[] = [
-    { key: 'habilidade', label: sportCfg.skillLabels.habilidade },
-    { key: 'preparoFisico', label: sportCfg.skillLabels.preparoFisico },
-    { key: 'chute', label: sportCfg.skillLabels.chute },
-    { key: 'defesa', label: sportCfg.skillLabels.defesa },
-    { key: 'ataque', label: sportCfg.skillLabels.ataque },
-  ];
 
   const isAdmin =
     (currentUser.role === 'owner' || currentUser.role === 'admin') &&
@@ -1445,33 +1439,14 @@ export function PlayersView({
 
                   <div className="space-y-2.5">
                     <h3 className="text-sm font-bold text-slate-900">
-                      Autoavaliação ({sportCfg.shortLabel})
+                      Autoavaliação
                     </h3>
-                    {skillFields.map(({ key, label }) => (
-                      <div key={`self-${key}`} className="space-y-1">
-                        <div className="flex items-center justify-between text-xs">
-                          <span className="text-slate-700">{label}</span>
-                          <span className="font-mono font-bold text-slate-900">
-                            {selfSkills[key]}/10
-                          </span>
-                        </div>
-                        <input
-                          type="range"
-                          min={1}
-                          max={10}
-                          step={1}
-                          disabled={!canEditSelected}
-                          value={selfSkills[key]}
-                          onChange={(e) =>
-                            setSelfSkills((prev) => ({
-                              ...prev,
-                              [key]: Number(e.target.value),
-                            }))
-                          }
-                          className="w-full accent-slate-800"
-                        />
-                      </div>
-                    ))}
+                    <SkillSlidersInput
+                      values={selfSkills}
+                      onChange={setSelfSkills}
+                      disabled={!canEditSelected}
+                      accent="slate"
+                    />
                   </div>
 
                   <div className="pt-3 border-t border-slate-200 space-y-2.5">
@@ -1493,31 +1468,12 @@ export function PlayersView({
                       )}
                     </div>
 
-                    {skillFields.map(({ key, label }) => (
-                      <div key={`admin-${key}`} className="space-y-1">
-                        <div className="flex items-center justify-between text-xs">
-                          <span className="text-slate-700">{label}</span>
-                          <span className="font-mono font-bold text-emerald-700">
-                            {adminSkills[key]}/10
-                          </span>
-                        </div>
-                        <input
-                          type="range"
-                          min={1}
-                          max={10}
-                          step={1}
-                          disabled={!isAdmin}
-                          value={adminSkills[key]}
-                          onChange={(e) =>
-                            setAdminSkills((prev) => ({
-                              ...prev,
-                              [key]: Number(e.target.value),
-                            }))
-                          }
-                          className="w-full accent-emerald-700"
-                        />
-                      </div>
-                    ))}
+                    <SkillSlidersInput
+                      values={adminSkills}
+                      onChange={setAdminSkills}
+                      disabled={!isAdmin}
+                      accent="emerald"
+                    />
                   </div>
                 </div>
               )}

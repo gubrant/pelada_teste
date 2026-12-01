@@ -125,9 +125,11 @@ export function PeladasView({
     activeGroup.playersPerTeam || sportCfg.defaultPlayersPerTeam,
   );
 
-  const [drawTeamCount, setDrawTeamCount] = useState(selectedPelada?.teamCount || 2);
-  const [drawPlayersPerTeam, setDrawPlayersPerTeam] = useState(
-    selectedPelada?.playersPerTeam || sportCfg.defaultPlayersPerTeam,
+  const [drawTeamCountInput, setDrawTeamCountInput] = useState(
+    String(selectedPelada?.teamCount || 2),
+  );
+  const [drawPlayersPerTeamInput, setDrawPlayersPerTeamInput] = useState(
+    String(selectedPelada?.playersPerTeam || sportCfg.defaultPlayersPerTeam),
   );
 
   useEffect(() => {
@@ -140,9 +142,9 @@ export function PeladasView({
 
   useEffect(() => {
     if (!selectedPelada) return;
-    setDrawTeamCount(selectedPelada.teamCount || 2);
-    setDrawPlayersPerTeam(
-      selectedPelada.playersPerTeam || sportCfg.defaultPlayersPerTeam,
+    setDrawTeamCountInput(String(selectedPelada.teamCount || 2));
+    setDrawPlayersPerTeamInput(
+      String(selectedPelada.playersPerTeam || sportCfg.defaultPlayersPerTeam),
     );
   }, [selectedPelada?.id, selectedPelada?.teamCount, selectedPelada?.playersPerTeam, sportCfg.defaultPlayersPerTeam]);
 
@@ -626,44 +628,80 @@ export function PeladasView({
                 {isAdmin && selectedPelada.status !== 'completed' && (
                   <div className="flex flex-wrap items-end gap-2">
                     <div>
-                      <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                      <label
+                        htmlFor="draw-team-count"
+                        className="block text-[11px] font-medium text-slate-600 mb-1"
+                      >
                         Qtd. times
                       </label>
-                      <select
+                      <input
+                        id="draw-team-count"
+                        type="number"
+                        inputMode="numeric"
+                        min={2}
+                        max={6}
                         aria-label="Quantidade de times"
-                        value={drawTeamCount}
-                        onChange={(e) => setDrawTeamCount(Number(e.target.value))}
-                        className="h-11 px-3 rounded-xl border border-slate-300 bg-white text-xs sm:text-sm font-semibold text-slate-800 cursor-pointer"
-                      >
-                        {[2, 3, 4, 5, 6].map((cnt) => (
-                          <option key={cnt} value={cnt}>
-                            {cnt} Times
-                          </option>
-                        ))}
-                      </select>
+                        value={drawTeamCountInput}
+                        onChange={(e) =>
+                          setDrawTeamCountInput(e.target.value.replace(/\D/g, '').slice(0, 2))
+                        }
+                        onBlur={() => {
+                          const parsed = Number(drawTeamCountInput);
+                          const clamped = Number.isFinite(parsed) && parsed > 0
+                            ? Math.max(2, Math.min(6, Math.round(parsed)))
+                            : selectedPelada.teamCount || 2;
+                          setDrawTeamCountInput(String(clamped));
+                        }}
+                        className="h-11 w-20 px-3 rounded-xl border border-slate-300 bg-white text-center font-mono tabular-nums text-base sm:text-sm font-semibold text-slate-800"
+                      />
                     </div>
 
                     <div>
-                      <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                      <label
+                        htmlFor="draw-players-per-team"
+                        className="block text-[11px] font-medium text-slate-600 mb-1"
+                      >
                         Atletas / time
                       </label>
-                      <select
+                      <input
+                        id="draw-players-per-team"
+                        type="number"
+                        inputMode="numeric"
+                        min={3}
+                        max={11}
                         aria-label="Atletas por time"
-                        value={drawPlayersPerTeam}
-                        onChange={(e) => setDrawPlayersPerTeam(Number(e.target.value))}
-                        className="h-11 px-3 rounded-xl border border-slate-300 bg-white text-xs sm:text-sm font-semibold text-slate-800 cursor-pointer"
-                      >
-                        {[3, 4, 5, 6, 7, 8, 9, 10, 11].map((num) => (
-                          <option key={num} value={num}>
-                            {num} atletas
-                          </option>
-                        ))}
-                      </select>
+                        value={drawPlayersPerTeamInput}
+                        onChange={(e) =>
+                          setDrawPlayersPerTeamInput(e.target.value.replace(/\D/g, '').slice(0, 2))
+                        }
+                        onBlur={() => {
+                          const parsed = Number(drawPlayersPerTeamInput);
+                          const clamped = Number.isFinite(parsed) && parsed > 0
+                            ? Math.max(3, Math.min(11, Math.round(parsed)))
+                            : selectedPelada.playersPerTeam || sportCfg.defaultPlayersPerTeam;
+                          setDrawPlayersPerTeamInput(String(clamped));
+                        }}
+                        className="h-11 w-20 px-3 rounded-xl border border-slate-300 bg-white text-center font-mono tabular-nums text-base sm:text-sm font-semibold text-slate-800"
+                      />
                     </div>
 
                     <button
                       type="button"
-                      onClick={() => handleDraw(drawTeamCount, drawPlayersPerTeam)}
+                      onClick={() => {
+                        const parsedTeams = Number(drawTeamCountInput);
+                        const parsedPlayers = Number(drawPlayersPerTeamInput);
+                        const clampedTeams =
+                          Number.isFinite(parsedTeams) && parsedTeams > 0
+                            ? Math.max(2, Math.min(6, Math.round(parsedTeams)))
+                            : selectedPelada.teamCount || 2;
+                        const clampedPlayers =
+                          Number.isFinite(parsedPlayers) && parsedPlayers > 0
+                            ? Math.max(3, Math.min(11, Math.round(parsedPlayers)))
+                            : selectedPelada.playersPerTeam || sportCfg.defaultPlayersPerTeam;
+                        setDrawTeamCountInput(String(clampedTeams));
+                        setDrawPlayersPerTeamInput(String(clampedPlayers));
+                        handleDraw(clampedTeams, clampedPlayers);
+                      }}
                       disabled={busyAction === 'draw'}
                       className="min-h-[44px] px-4 rounded-xl bg-emerald-700 active:bg-emerald-800 text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                     >

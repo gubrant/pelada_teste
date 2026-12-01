@@ -29,6 +29,7 @@ import {
   type FichaSubmitPayload,
 } from './components/PlayerRegistrationForm';
 import { PlayersView } from './components/PlayersView';
+import { SkillSlidersInput } from './components/SkillSlidersInput';
 import type {
   ApprovalStatus,
   AvailableUserOption,
@@ -1128,31 +1129,6 @@ export default function App() {
                             : 'Peladeiro aprovado'}
                   </span>
                 </div>
-
-                <div className="flex items-center gap-2 shrink-0">
-                  {!workspaceUser.id ? (
-                    <button
-                      type="button"
-                      onClick={openJoinCurrentGroupModal}
-                      className="min-h-[38px] w-full sm:w-auto px-4 rounded-lg bg-emerald-700 active:bg-emerald-800 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
-                    >
-                      <UserPlus className="w-3.5 h-3.5" />
-                      <span>Solicitar Inscrição</span>
-                    </button>
-                  ) : workspaceUser.approvalStatus === 'approved' ? (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setOpenInviteOnPlayersTab(true);
-                        navigateTo('players');
-                      }}
-                      className="min-h-[38px] px-3.5 rounded-lg border border-emerald-700 bg-emerald-50 active:bg-emerald-100 text-emerald-800 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <UserPlus className="w-3.5 h-3.5" />
-                      <span>Convidar Peladeiro</span>
-                    </button>
-                  ) : null}
-                </div>
               </div>
 
               {workspaceUser.id && workspaceUser.approvalStatus === 'pending' && (
@@ -1416,32 +1392,11 @@ export default function App() {
                   <Sliders className="w-3.5 h-3.5 text-emerald-700" />
                   <span>Autoavaliação inicial para {sportCfg.label} (1 a 10):</span>
                 </p>
-                {(
-                  Object.keys(sportCfg.skillLabels) as (keyof SkillRatings)[]
-                ).map((key) => (
-                  <div key={key} className="flex items-center justify-between gap-3">
-                    <label className="text-xs text-slate-700 flex-1">
-                      {sportCfg.skillLabels[key]}
-                    </label>
-                    <input
-                      type="range"
-                      min={1}
-                      max={10}
-                      step={1}
-                      value={joinSkills[key]}
-                      onChange={(e) =>
-                        setJoinSkills((prev) => ({
-                          ...prev,
-                          [key]: Number(e.target.value),
-                        }))
-                      }
-                      className="w-28 accent-emerald-700"
-                    />
-                    <span className="w-6 text-right font-mono tabular-nums text-xs font-bold text-slate-900">
-                      {joinSkills[key]}
-                    </span>
-                  </div>
-                ))}
+                <SkillSlidersInput
+                  values={joinSkills}
+                  onChange={setJoinSkills}
+                  accent="emerald"
+                />
               </div>
 
               <div className="flex justify-end gap-2 pt-2">
