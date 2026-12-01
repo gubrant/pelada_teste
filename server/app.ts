@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import express, { type Response } from 'express';
+import express, { type Request, type Response } from 'express';
 import type {
   AvailableUserOption,
   BloodType,
@@ -7,48 +7,44 @@ import type {
   FinanceCategory,
   FinanceEntry,
   FinanceType,
-  FutsalPosition,
   GroupMember,
   GroupSummary,
   MatchEvent,
   MatchEventType,
-  PeladaGroup,
   PeladaSession,
-  PendingUserSummary,
   PlayerProfile,
   PlayerStatsSummary,
-  PublicGroupOption,
   SkillRatings,
   TeamRoster,
   UserRole,
 } from '../src/types.ts';
 import { getAttendanceDeadlineMs } from '../src/utils/peladaTime.ts';
+import { isValidPhone, normalizePhone } from '../src/utils/phone.ts';
 import {
-  type AuthenticatedRequest,
+  getSportConfig,
+  isValidSportType,
+  type SportType,
+} from '../src/utils/sportConfig.ts';
+import {
   createSessionToken,
-  hashPin,
-  requireAuth,
-  verifyPin,
-} from './auth.ts';
+  hashActionPassword,
+  isValidSixCharPassword,
+  verifyActionPassword,
+  verifySessionToken,
+} from './security.ts';
 import {
   type AppDatabase,
   computeFinalRating,
   drawBalancedTeams,
   getDb,
   getGroupMemberProfiles,
+  sanitizeGroup,
   sanitizeUser,
   saveDb,
   syncRecurringPeladas,
+  type StoredGroup,
   type StoredUser,
 } from './store.ts';
-
-const VALID_POSITIONS: FutsalPosition[] = [
-  'Goleiro',
-  'Fixo',
-  'Ala Esquerdo',
-  'Ala Direito',
-  'Pivô',
-];
 
 const VALID_FEET: DominantFoot[] = ['Destro', 'Canhoto', 'Ambidestro'];
 
@@ -106,6 +102,131 @@ function normalizeSkills(input: unknown, fallback: SkillRatings): SkillRatings {
     defesa: clampSkill(obj.defesa, fallback.defesa),
     ataque: clampSkill(obj.ataque, fallback.ataque),
   };
+}
+
+function normalizePositionForSport(raw: unknown, sportType: SportType): string {
+  const cfg = getSportConfig(sportType);
+  if (typeof raw === 'string' && cfg.positions.includes(raw.trim())) {
+    return raw.trim();
+  }
+  return cfg.defaultPosition;
+}
+
+function normalizePlayStyleForSport(raw: unknown, sportType: SportType): string {
+  const cfg = getSportConfig(sportType);
+  if (typeof raw === 'string' && raw.trim()) {
+    return raw.trim().slice(0, 80);
+  }
+  return cfg.defaultPlayStyle;
+}
+
+function normalizeLoginName(name: string): string {
+  return name
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+}
+
+function matchesUserLogin(user: StoredUser, normalizedTarget: string): boolean {
+  if (normalizeLoginName(user.name) === normalizedTarget) return true;
+  if (user.username && normalizeLoginName(user.username) === normalizedTarget) {
+    return true;
+  }
+  return false;
+}
+
+function getActorId(req: Request): string {
+  const authHeader = req.header('authorization');
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    return '';
+  }
+  const token = authHeader.slice(7).trim();
+  return verifySessionToken(token) || '';
+}
+
+function requireAuthUser(
+  db: AppDatabase,
+  req: Request,
+  res: Response,
+  options: { requireCompletedProfile?: boolean } = {},
+): StoredUser | null {
+  const { requireCompletedProfile = true } = options;
+  const actorId = getActorId(req);
+  if (!actorId) {
+    res.status(401).json({
+      error: 'Faça login com seu nome e senha de 6 caracteres para continuar.',
+      code: 'AUTH_REQUIRED',
+    });
+    return null;
+  }
+  const user = db.users.find((u) => u.id === actorId && u.active);
+  if (!user) {
+    res.status(401).json({
+      error: 'Sessão inválida ou usuário inativo. Faça login novamente.',
+      code: 'AUTH_REQUIRED',
+    });
+    return null;
+  }
+  if (requireCompletedProfile && !user.profileCompleted) {
+    res.status(403).json({
+      error: 'Conclua o preenchimento obrigatório da sua ficha de inscrição para acessar as peladas.',
+      code: 'PROFILE_INCOMPLETE',
+    });
+    return null;
+  }
+  return user;
+}
+
+function getActionPasswordFromReq(req: Request): string {
+  const headerVal = req.header('x-action-password');
+  if (typeof headerVal === 'string' && headerVal.trim()) {
+    return headerVal.trim();
+  }
+  const body = req.body as Record<string, unknown> | undefined;
+  if (body && typeof body.actionPassword === 'string') {
+    return body.actionPassword.trim();
+  }
+  return '';
+}
+
+function isAdminRole(role: UserRole): boolean {
+  return role === 'owner' || role === 'admin';
+}
+
+function isOwnerMember(group: StoredGroup, membership: GroupMember): boolean {
+  return membership.role === 'owner' || group.ownerId === membership.playerId;
+}
+
+function verifyGroupActionPassword(
+  group: StoredGroup,
+  req: Request,
+  res: Response,
+): boolean {
+  if (!group.actionPasswordHash || !group.actionPasswordSalt) {
+    res.status(428).json({
+      error: 'Defina uma senha de alterações para esta pelada antes de continuar.',
+      code: 'PASSWORD_SETUP_REQUIRED',
+    });
+    return false;
+  }
+  const password = getActionPasswordFromReq(req);
+  if (!password) {
+    res.status(403).json({
+      error: 'Informe a senha da pelada para confirmar esta alteração.',
+      code: 'PASSWORD_REQUIRED',
+    });
+    return false;
+  }
+  if (!verifyActionPassword(password, group.actionPasswordHash, group.actionPasswordSalt)) {
+    res.status(403).json({
+      error: 'Senha da pelada incorreta.',
+      code: 'INVALID_PASSWORD',
+    });
+    return false;
+  }
+  return true;
 }
 
 function computeStats(
@@ -169,36 +290,73 @@ function computeStats(
   return stats;
 }
 
-function getGroupContext(
+function getGroupActorContext(
   db: AppDatabase,
   groupId: string,
-  userId: string,
+  actorId: string,
   res: Response,
-  requireAdminRole = false,
-): { group: PeladaGroup; membership: GroupMember; user: StoredUser } | null {
-  const user = db.users.find((u) => u.id === userId);
-  if (!user || !user.active) {
-    res.status(401).json({ error: 'Usuário não encontrado ou inativo.' });
-    return null;
-  }
+  options: {
+    requireAdmin?: boolean;
+    requireOwner?: boolean;
+    allowPendingSelf?: boolean;
+  } = {},
+): { group: StoredGroup; membership: GroupMember; user: StoredUser } | null {
+  const { requireAdmin = false, requireOwner = false, allowPendingSelf = false } = options;
 
   const group = db.groups.find((g) => g.id === groupId);
   if (!group) {
-    res.status(404).json({ error: 'Pelada fixa não encontrada.' });
+    res.status(404).json({ error: 'Pelada não encontrada.' });
     return null;
   }
 
-  const membership = group.members.find((m) => m.playerId === userId);
-  if (!membership || !membership.active) {
-    res.status(403).json({
-      error: 'Você não participa desta pelada fixa. Entre no grupo para acessar.',
+  if (!actorId) {
+    res.status(401).json({
+      error: 'Faça login com seu nome e senha de 6 caracteres para continuar.',
+      code: 'AUTH_REQUIRED',
     });
     return null;
   }
 
-  if (requireAdminRole && membership.role !== 'admin') {
+  const user = db.users.find((u) => u.id === actorId && u.active);
+  if (!user) {
     res.status(403).json({
-      error: 'Ação restrita aos administradores desta pelada.',
+      error: 'Perfil selecionado não encontrado ou inativo.',
+    });
+    return null;
+  }
+
+  const membership = group.members.find((m) => m.playerId === actorId && m.active);
+  if (!membership) {
+    res.status(403).json({
+      error: 'Você ainda não faz parte do elenco desta pelada.',
+    });
+    return null;
+  }
+
+  if (membership.approvalStatus === 'rejected') {
+    res.status(403).json({
+      error: 'Sua inscrição nesta pelada não foi aprovada.',
+    });
+    return null;
+  }
+
+  if (!allowPendingSelf && membership.approvalStatus !== 'approved') {
+    res.status(403).json({
+      error: 'Sua inscrição ainda aguarda aprovação do dono ou administrador desta pelada.',
+    });
+    return null;
+  }
+
+  if (requireOwner && !isOwnerMember(group, membership)) {
+    res.status(403).json({
+      error: 'Ação exclusiva do dono da pelada.',
+    });
+    return null;
+  }
+
+  if (requireAdmin && !isAdminRole(membership.role)) {
+    res.status(403).json({
+      error: 'Ação restrita ao dono e aos administradores desta pelada.',
     });
     return null;
   }
@@ -206,20 +364,26 @@ function getGroupContext(
   return { group, membership, user };
 }
 
-function buildGroupSummaries(db: AppDatabase, userId: string): GroupSummary[] {
+function buildGroupSummaries(db: AppDatabase, actorId?: string): GroupSummary[] {
   const userMap = new Map(db.users.map((u) => [u.id, u]));
   return db.groups
     .map((group) => {
-      const membership = group.members.find(
-        (m) => m.playerId === userId && m.active,
-      );
-      const isMember = Boolean(membership);
-      const activeMembers = group.members.filter((m) => {
+      const membership = actorId
+        ? group.members.find((m) => m.playerId === actorId && m.active)
+        : undefined;
+      const isMember = Boolean(membership && membership.approvalStatus === 'approved');
+
+      const approvedMembers = group.members.filter((m) => {
         const u = userMap.get(m.playerId);
-        return Boolean(u && u.active && m.active);
+        return Boolean(u && u.active && m.active && m.approvalStatus === 'approved');
       });
-      const adminCount = activeMembers.filter((m) => m.role === 'admin').length;
-      const creator = userMap.get(group.createdBy);
+      const pendingMembers = group.members.filter((m) => {
+        const u = userMap.get(m.playerId);
+        return Boolean(u && u.active && m.active && m.approvalStatus === 'pending');
+      });
+      const adminCount = approvedMembers.filter((m) => isAdminRole(m.role)).length;
+      const ownerId = group.ownerId || group.createdBy;
+      const ownerUser = userMap.get(ownerId) || userMap.get(group.createdBy);
 
       const groupPeladas = db.peladas
         .filter((p) => p.groupId === group.id && p.status !== 'cancelled')
@@ -229,32 +393,39 @@ function buildGroupSummaries(db: AppDatabase, userId: string): GroupSummary[] {
         groupPeladas.find((p) => p.status === 'scheduled') ||
         groupPeladas[groupPeladas.length - 1];
 
-      let balance: number | undefined;
-      if (isMember) {
-        balance = db.finance
-          .filter((f) => f.groupId === group.id)
-          .reduce(
-            (acc, entry) =>
-              entry.type === 'income' ? acc + entry.amount : acc - entry.amount,
-            0,
-          );
-      }
+      const balance = db.finance
+        .filter((f) => f.groupId === group.id)
+        .reduce(
+          (acc, entry) =>
+            entry.type === 'income' ? acc + entry.amount : acc - entry.amount,
+          0,
+        );
+
+      const sportType: SportType = isValidSportType(group.sportType)
+        ? group.sportType
+        : 'futsal';
+      const sportCfg = getSportConfig(sportType);
 
       return {
         id: group.id,
         name: group.name,
         description: group.description,
+        sportType,
         dayOfWeek: group.dayOfWeek,
         time: group.time,
         location: group.location,
         teamCount: group.teamCount,
-        playersPerTeam: group.playersPerTeam || 5,
+        playersPerTeam: group.playersPerTeam || sportCfg.defaultPlayersPerTeam,
         autoSchedule: group.autoSchedule,
-        memberCount: activeMembers.length,
+        ownerId,
+        hasActionPassword: Boolean(group.actionPasswordHash && group.actionPasswordSalt),
+        memberCount: approvedMembers.length,
+        pendingCount: pendingMembers.length,
         adminCount,
-        creatorName: creator?.name || 'Organizador',
+        creatorName: ownerUser?.name || 'Organizador',
         isMember,
         myRole: membership ? membership.role : null,
+        myApprovalStatus: membership ? membership.approvalStatus : null,
         nextMatchDate: nextMatch?.date,
         nextMatchTime: nextMatch?.time,
         nextMatchStatus: nextMatch?.status,
@@ -267,15 +438,16 @@ function buildGroupSummaries(db: AppDatabase, userId: string): GroupSummary[] {
     });
 }
 
-function buildGroupWorkspace(db: AppDatabase, group: PeladaGroup) {
+function buildGroupWorkspace(db: AppDatabase, group: StoredGroup) {
+  const safeGroup = sanitizeGroup(group);
   const members = getGroupMemberProfiles(db, group);
   const memberIds = new Set(group.members.map((m) => m.playerId));
   const availableUsers: AvailableUserOption[] = db.users
     .filter((u) => u.active && !memberIds.has(u.id))
     .map((u) => ({
       id: u.id,
-      username: u.username,
       name: u.name,
+      phone: normalizePhone(u.phone),
       avatarUrl: u.avatarUrl,
       preferredPosition: u.preferredPosition,
       dominantFoot: u.dominantFoot,
@@ -290,10 +462,11 @@ function buildGroupWorkspace(db: AppDatabase, group: PeladaGroup) {
     .filter((p) => p.groupId === group.id)
     .sort((a, b) => b.date.localeCompare(a.date));
 
-  const stats = computeStats(peladas, members);
+  const approvedMembers = members.filter((m) => m.approvalStatus === 'approved');
+  const stats = computeStats(peladas, approvedMembers);
 
   return {
-    group,
+    group: safeGroup,
     members,
     availableUsers,
     finance,
@@ -302,48 +475,53 @@ function buildGroupWorkspace(db: AppDatabase, group: PeladaGroup) {
   };
 }
 
-function getAdminGroupIds(db: AppDatabase, userId: string): Set<string> {
-  return new Set(
-    db.groups
-      .filter((g) =>
-        g.members.some(
-          (m) => m.playerId === userId && m.active && m.role === 'admin',
-        ),
-      )
-      .map((g) => g.id),
-  );
-}
+function createProfileRecord(params: {
+  name: string;
+  phone: string;
+  avatarUrl?: string;
+  address?: string;
+  dominantFoot?: DominantFoot;
+  preferredPosition?: string;
+  playStyle?: string;
+  health?: Partial<PlayerProfile['health']>;
+  selfSkills?: SkillRatings;
+  adminSkills?: SkillRatings;
+}): StoredUser {
+  const defaultSkills: SkillRatings = {
+    habilidade: 7,
+    preparoFisico: 7,
+    chute: 7,
+    defesa: 7,
+    ataque: 7,
+  };
+  const selfSkills = params.selfSkills || defaultSkills;
+  const adminSkills = params.adminSkills || selfSkills;
 
-function buildPendingUsersForAdmin(
-  db: AppDatabase,
-  adminGroupIds: Set<string>,
-): PendingUserSummary[] {
-  if (adminGroupIds.size === 0) return [];
-  const groupNameMap = new Map(db.groups.map((g) => [g.id, g.name]));
-  return db.users
-    .filter((u) => {
-      if (u.approvalStatus !== 'pending') return false;
-      const reqIds = Array.isArray(u.requestedGroupIds) ? u.requestedGroupIds : [];
-      if (reqIds.length === 0) return true;
-      return reqIds.some((gid) => adminGroupIds.has(gid));
-    })
-    .map((u) => {
-      const reqIds = Array.isArray(u.requestedGroupIds) ? u.requestedGroupIds : [];
-      return {
-        id: u.id,
-        username: u.username,
-        name: u.name,
-        preferredPosition: u.preferredPosition,
-        dominantFoot: u.dominantFoot,
-        requestedGroupIds: reqIds,
-        requestedGroupNames: reqIds
-          .map((gid) => groupNameMap.get(gid))
-          .filter((name): name is string => Boolean(name)),
-        requestedNotes: u.requestedNotes || '',
-        createdAt: u.createdAt,
-      };
-    })
-    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  return {
+    id: `usr-${crypto.randomUUID().slice(0, 8)}`,
+    name: params.name,
+    phone: normalizePhone(params.phone),
+    role: 'player',
+    approvalStatus: 'approved',
+    active: true,
+    avatarUrl: params.avatarUrl || '',
+    address: params.address || '',
+    dominantFoot: params.dominantFoot || 'Destro',
+    preferredPosition: params.preferredPosition || 'Ala Direito',
+    playStyle: params.playStyle || 'Ala veloz / 1x1',
+    health: {
+      emergencyContact: params.health?.emergencyContact || '',
+      healthPlan: params.health?.healthPlan || '',
+      bloodType: params.health?.bloodType || 'Não informado',
+      healthIssues: params.health?.healthIssues || 'Nenhum',
+      continuousMedication: params.health?.continuousMedication || 'Nenhum',
+    },
+    selfSkills,
+    adminSkills,
+    finalRating: computeFinalRating(adminSkills),
+    adminReviewed: true,
+    createdAt: new Date().toISOString(),
+  };
 }
 
 export function createApp() {
@@ -354,122 +532,43 @@ export function createApp() {
     res.json({ ok: true });
   });
 
-  // Public list of fixed peladas (minimal safe metadata for registration preference)
-  app.get('/api/auth/public-groups', (_req, res) => {
-    const db = getDb();
-    const groups: PublicGroupOption[] = db.groups
-      .map((g) => ({
-        id: g.id,
-        name: g.name,
-        dayOfWeek: g.dayOfWeek,
-        time: g.time,
-        location: g.location,
-      }))
-      .sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
-    res.json({ groups });
-  });
-
-  // Authentication & Registration
-  app.post('/api/auth/login', (req, res) => {
-    const username = typeof req.body?.username === 'string'
-      ? req.body.username.trim().toLowerCase()
-      : '';
-    const pin = typeof req.body?.pin === 'string' ? req.body.pin.trim() : '';
-
-    if (!username || !/^\d{6}$/.test(pin)) {
-      res.status(400).json({
-        error: 'Informe o nome de usuário e uma senha numérica de 6 dígitos.',
-      });
-      return;
-    }
-
-    const db = getDb();
-    const user = db.users.find((u) => u.username.toLowerCase() === username);
-    if (!user || !verifyPin(pin, user.pinHash, user.pinSalt)) {
-      res.status(401).json({ error: 'Usuário ou senha incorretos.' });
-      return;
-    }
-
-    if (user.approvalStatus === 'pending') {
-      res.status(403).json({
-        error:
-          'Seu cadastro está aguardando aprovação de um administrador e indicação da sua pelada fixa.',
-      });
-      return;
-    }
-
-    if (user.approvalStatus === 'rejected') {
-      res.status(403).json({
-        error: 'Sua solicitação de cadastro não foi aprovada pelo administrador.',
-      });
-      return;
-    }
-
-    if (!user.active) {
-      res.status(403).json({
-        error: 'Este cadastro está desativado. Procure um administrador.',
-      });
-      return;
-    }
-
-    const token = createSessionToken({
-      sub: user.id,
-      username: user.username,
-    });
-
-    res.json({ token, user: sanitizeUser(user) });
-  });
+  // ==========================================
+  // SIMPLE AUTH (NAME + 6-CHAR PASSWORD) & MANDATORY FICHA
+  // ==========================================
 
   app.post('/api/auth/register', (req, res) => {
-    const body = req.body as Record<string, unknown>;
-    const username = typeof body.username === 'string'
-      ? body.username.trim().toLowerCase()
-      : '';
-    const name = typeof body.name === 'string' ? body.name.trim() : '';
-    const pin = typeof body.pin === 'string' ? body.pin.trim() : '';
+    const db = getDb();
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+      string,
+      unknown
+    >;
+    const rawName = typeof body.name === 'string' ? body.name.trim().replace(/\s+/g, ' ') : '';
+    const password = typeof body.password === 'string' ? body.password : '';
 
-    if (!/^[a-z0-9._-]{2,30}$/.test(username)) {
+    if (rawName.length < 2 || rawName.length > 80) {
+      res.status(400).json({ error: 'Informe um nome válido (entre 2 e 80 caracteres).' });
+      return;
+    }
+    if (!isValidSixCharPassword(password)) {
       res.status(400).json({
-        error: 'Login inválido. Use 2 a 30 caracteres (letras minúsculas, números, ponto ou underline).',
+        error:
+          'A senha deve ter exatamente 6 caracteres (pode usar letras, números, acentos ou símbolos).',
       });
       return;
     }
-    if (name.length < 2 || name.length > 80) {
-      res.status(400).json({ error: 'Informe seu nome completo.' });
-      return;
-    }
-    if (!/^\d{6}$/.test(pin)) {
-      res.status(400).json({ error: 'A senha deve conter exatamente 6 dígitos numéricos.' });
-      return;
-    }
 
-    const db = getDb();
-    if (db.users.some((u) => u.username.toLowerCase() === username)) {
-      res.status(409).json({ error: `O login "${username}" já está cadastrado.` });
+    const normalizedTarget = normalizeLoginName(rawName);
+    const exists = db.users.some(
+      (u) => u.active && matchesUserLogin(u, normalizedTarget),
+    );
+    if (exists) {
+      res.status(409).json({
+        error: 'Já existe uma conta com este nome. Faça login ou informe outro nome.',
+      });
       return;
     }
 
-    const validGroupIds = new Set(db.groups.map((g) => g.id));
-    const rawRequestedIds = Array.isArray(body.requestedGroupIds)
-      ? body.requestedGroupIds.filter((gid): gid is string => typeof gid === 'string')
-      : typeof body.requestedGroupId === 'string' && body.requestedGroupId.trim()
-        ? [body.requestedGroupId.trim()]
-        : [];
-    const requestedGroupIds = rawRequestedIds.filter((gid) => validGroupIds.has(gid));
-    const requestedNotes =
-      typeof body.requestedNotes === 'string'
-        ? body.requestedNotes.trim().slice(0, 200)
-        : '';
-
-    const dominantFoot: DominantFoot = VALID_FEET.includes(body.dominantFoot as DominantFoot)
-      ? (body.dominantFoot as DominantFoot)
-      : 'Destro';
-    const preferredPosition: FutsalPosition = VALID_POSITIONS.includes(
-      body.preferredPosition as FutsalPosition,
-    )
-      ? (body.preferredPosition as FutsalPosition)
-      : 'Ala Direito';
-
+    const { hash, salt } = hashActionPassword(password);
     const defaultSkills: SkillRatings = {
       habilidade: 7,
       preparoFisico: 7,
@@ -477,21 +576,19 @@ export function createApp() {
       defesa: 7,
       ataque: 7,
     };
-    const { hash, salt } = hashPin(pin);
 
     const newUser: StoredUser = {
       id: `usr-${crypto.randomUUID().slice(0, 8)}`,
-      username,
-      name,
+      name: rawName,
+      phone: '',
       role: 'player',
-      active: false,
-      approvalStatus: 'pending',
-      requestedGroupIds,
-      requestedNotes,
+      approvalStatus: 'approved',
+      active: true,
       avatarUrl: '',
       address: '',
-      dominantFoot,
-      preferredPosition,
+      dominantFoot: 'Destro',
+      preferredPosition: 'Ala Direito',
+      playStyle: 'Ala veloz / 1x1',
       health: {
         emergencyContact: '',
         healthPlan: '',
@@ -499,458 +596,302 @@ export function createApp() {
         healthIssues: 'Nenhum',
         continuousMedication: 'Nenhum',
       },
-      selfSkills: defaultSkills,
-      adminSkills: defaultSkills,
+      selfSkills: { ...defaultSkills },
+      adminSkills: { ...defaultSkills },
       finalRating: computeFinalRating(defaultSkills),
       adminReviewed: false,
+      profileCompleted: false,
+      passwordHash: hash,
+      passwordSalt: salt,
       createdAt: new Date().toISOString(),
-      pinHash: hash,
-      pinSalt: salt,
     };
 
     db.users.push(newUser);
     saveDb(db);
 
-    res.status(201).json({
-      pendingApproval: true,
-      message:
-        'Solicitação enviada para aprovação! Assim que um administrador aprovar seu cadastro e indicar sua pelada, você poderá acessar com seu login e senha.',
-      user: sanitizeUser(newUser),
-    });
+    const token = createSessionToken(newUser.id);
+    res.status(201).json({ token, user: sanitizeUser(newUser) });
   });
 
-  app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/auth/login', (req, res) => {
     const db = getDb();
-    const user = db.users.find((u) => u.id === req.session?.sub);
-    if (!user || !user.active) {
-      res.status(401).json({ error: 'Usuário não encontrado ou inativo.' });
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+      string,
+      unknown
+    >;
+    const rawName = typeof body.name === 'string' ? body.name.trim().replace(/\s+/g, ' ') : '';
+    const password = typeof body.password === 'string' ? body.password : '';
+
+    if (rawName.length < 2) {
+      res.status(400).json({ error: 'Informe seu nome para entrar.' });
       return;
     }
+    if (!isValidSixCharPassword(password)) {
+      res.status(400).json({
+        error:
+          'A senha deve ter exatamente 6 caracteres (letras, números, acentos ou símbolos).',
+      });
+      return;
+    }
+
+    const normalizedTarget = normalizeLoginName(rawName);
+    const user = db.users.find(
+      (u) => u.active && matchesUserLogin(u, normalizedTarget),
+    );
+    if (!user) {
+      res.status(401).json({ error: 'Nome ou senha de 6 caracteres inválidos.' });
+      return;
+    }
+
+    if (!user.passwordHash || !user.passwordSalt) {
+      res.status(428).json({
+        error:
+          'Primeiro acesso: este cadastro ainda não possui senha definida. Confirme para ativar sua senha de 6 caracteres.',
+        code: 'CLAIM_PASSWORD_REQUIRED',
+        userName: user.name,
+      });
+      return;
+    }
+
+    if (!verifyActionPassword(password, user.passwordHash, user.passwordSalt)) {
+      res.status(401).json({ error: 'Nome ou senha de 6 caracteres inválidos.' });
+      return;
+    }
+
+    const token = createSessionToken(user.id);
+    res.json({ token, user: sanitizeUser(user) });
+  });
+
+  app.post('/api/auth/claim-password', (req, res) => {
+    const db = getDb();
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+      string,
+      unknown
+    >;
+    const rawName = typeof body.name === 'string' ? body.name.trim().replace(/\s+/g, ' ') : '';
+    const password = typeof body.password === 'string' ? body.password : '';
+
+    if (rawName.length < 2) {
+      res.status(400).json({ error: 'Informe seu nome completo.' });
+      return;
+    }
+    if (!isValidSixCharPassword(password)) {
+      res.status(400).json({
+        error:
+          'A senha deve ter exatamente 6 caracteres (pode usar letras, números, acentos ou símbolos).',
+      });
+      return;
+    }
+
+    const normalizedTarget = normalizeLoginName(rawName);
+    const user = db.users.find(
+      (u) => u.active && matchesUserLogin(u, normalizedTarget),
+    );
+    if (!user) {
+      res.status(404).json({ error: 'Cadastro não encontrado com este nome.' });
+      return;
+    }
+    if (user.passwordHash && user.passwordSalt) {
+      res.status(409).json({
+        error: 'Este cadastro já possui uma senha configurada. Use a opção Entrar.',
+        code: 'ALREADY_CLAIMED',
+      });
+      return;
+    }
+
+    const { hash, salt } = hashActionPassword(password);
+    user.passwordHash = hash;
+    user.passwordSalt = salt;
+    saveDb(db);
+
+    const token = createSessionToken(user.id);
+    res.json({ token, user: sanitizeUser(user) });
+  });
+
+  app.get('/api/auth/me', (req, res) => {
+    const db = getDb();
+    const user = requireAuthUser(db, req, res, { requireCompletedProfile: false });
+    if (!user) return;
     res.json({ user: sanitizeUser(user) });
   });
 
-  // Update own global profile (for editing own ficha from Hub or workspace)
-  app.put('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res) => {
-    const userId = req.session?.sub;
+  app.put('/api/auth/profile', (req, res) => {
     const db = getDb();
-    const idx = db.users.findIndex((u) => u.id === userId);
-    if (idx === -1) {
-      res.status(404).json({ error: 'Usuário não encontrado.' });
-      return;
-    }
-    const current = db.users[idx];
-    const body = req.body as Record<string, unknown>;
+    const user = requireAuthUser(db, req, res, { requireCompletedProfile: false });
+    if (!user) return;
 
-    if (body.avatarUrl !== undefined && !isSafeImageUrl(body.avatarUrl)) {
-      res.status(400).json({ error: 'Formato de imagem inválido ou muito grande.' });
-      return;
-    }
-
-    let nextPinHash = current.pinHash;
-    let nextPinSalt = current.pinSalt;
-    if (typeof body.pin === 'string' && body.pin.trim() !== '') {
-      const trimmedPin = body.pin.trim();
-      if (!/^\d{6}$/.test(trimmedPin)) {
-        res.status(400).json({ error: 'A senha deve ter exatamente 6 dígitos numéricos.' });
-        return;
-      }
-      const hashed = hashPin(trimmedPin);
-      nextPinHash = hashed.hash;
-      nextPinSalt = hashed.salt;
-    }
-
-    const rawHealth = (body.health && typeof body.health === 'object'
-      ? body.health
-      : {}) as Record<string, unknown>;
-
-    const nextSelfSkills = body.selfSkills
-      ? normalizeSkills(body.selfSkills, current.selfSkills)
-      : current.selfSkills;
-
-    const updated: StoredUser = {
-      ...current,
-      name:
-        typeof body.name === 'string' && body.name.trim().length >= 2
-          ? body.name.trim().slice(0, 80)
-          : current.name,
-      avatarUrl:
-        typeof body.avatarUrl === 'string' ? body.avatarUrl.trim() : current.avatarUrl,
-      address:
-        typeof body.address === 'string'
-          ? body.address.trim().slice(0, 200)
-          : current.address,
-      dominantFoot: VALID_FEET.includes(body.dominantFoot as DominantFoot)
-        ? (body.dominantFoot as DominantFoot)
-        : current.dominantFoot,
-      preferredPosition: VALID_POSITIONS.includes(body.preferredPosition as FutsalPosition)
-        ? (body.preferredPosition as FutsalPosition)
-        : current.preferredPosition,
-      health: {
-        emergencyContact:
-          typeof rawHealth.emergencyContact === 'string'
-            ? rawHealth.emergencyContact.trim().slice(0, 120)
-            : current.health.emergencyContact,
-        healthPlan:
-          typeof rawHealth.healthPlan === 'string'
-            ? rawHealth.healthPlan.trim().slice(0, 100)
-            : current.health.healthPlan,
-        bloodType: VALID_BLOOD_TYPES.includes(rawHealth.bloodType as BloodType)
-          ? (rawHealth.bloodType as BloodType)
-          : current.health.bloodType,
-        healthIssues:
-          typeof rawHealth.healthIssues === 'string'
-            ? rawHealth.healthIssues.trim().slice(0, 250)
-            : current.health.healthIssues,
-        continuousMedication:
-          typeof rawHealth.continuousMedication === 'string'
-            ? rawHealth.continuousMedication.trim().slice(0, 250)
-            : current.health.continuousMedication,
-      },
-      selfSkills: nextSelfSkills,
-      pinHash: nextPinHash,
-      pinSalt: nextPinSalt,
-    };
-
-    db.users[idx] = updated;
-    saveDb(db);
-    res.json({ user: sanitizeUser(updated) });
-  });
-
-  // Create a new player account (with login & 6-digit PIN) and optionally enroll in admin's fixed peladas
-  app.post('/api/users', requireAuth, (req: AuthenticatedRequest, res) => {
-    const requesterId = req.session!.sub;
-    const db = getDb();
-    const requester = db.users.find((u) => u.id === requesterId && u.active);
-    if (!requester) {
-      res.status(401).json({ error: 'Usuário inválido ou inativo.' });
-      return;
-    }
-
-    const adminGroupIds = new Set(
-      db.groups
-        .filter((g) =>
-          g.members.some(
-            (m) => m.playerId === requesterId && m.active && m.role === 'admin',
-          ),
-        )
-        .map((g) => g.id),
-    );
-
-    if (adminGroupIds.size === 0) {
-      res.status(403).json({
-        error: 'Apenas administradores de pelada podem cadastrar novos peladeiros.',
-      });
-      return;
-    }
-
-    const body = req.body as Record<string, unknown>;
-    const username = typeof body.username === 'string'
-      ? body.username.trim().toLowerCase()
-      : '';
-    const name = typeof body.name === 'string' ? body.name.trim() : '';
-    const pin = typeof body.pin === 'string' ? body.pin.trim() : '';
-
-    if (!/^[a-z0-9._-]{2,30}$/.test(username)) {
-      res.status(400).json({
-        error: 'Login inválido. Use 2 a 30 caracteres (letras minúsculas, números, ponto ou underline).',
-      });
-      return;
-    }
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+      string,
+      unknown
+    >;
+    const name = typeof body.name === 'string' ? body.name.trim().replace(/\s+/g, ' ') : '';
     if (name.length < 2 || name.length > 80) {
-      res.status(400).json({ error: 'Informe o nome completo do peladeiro.' });
-      return;
-    }
-    if (!/^\d{6}$/.test(pin)) {
-      res.status(400).json({ error: 'A senha deve conter exatamente 6 dígitos numéricos.' });
+      res.status(400).json({ error: 'Informe seu nome completo (mínimo 2 caracteres).' });
       return;
     }
 
-    const avatarUrl = typeof body.avatarUrl === 'string' ? body.avatarUrl.trim() : '';
+    const normalizedName = normalizeLoginName(name);
+    const nameConflict = db.users.find(
+      (u) => u.id !== user.id && u.active && matchesUserLogin(u, normalizedName),
+    );
+    if (nameConflict) {
+      res.status(409).json({
+        error: 'Já existe outro peladeiro cadastrado com este nome.',
+      });
+      return;
+    }
+
+    const phone = normalizePhone(String(body.phone || ''));
+    if (!isValidPhone(phone)) {
+      res.status(400).json({ error: 'Informe um número de telefone válido com DDD.' });
+      return;
+    }
+    const phoneConflict = db.users.find(
+      (u) => u.id !== user.id && u.active && normalizePhone(u.phone) === phone,
+    );
+    if (phoneConflict) {
+      res.status(409).json({
+        error: 'Este telefone já está vinculado a outro peladeiro.',
+      });
+      return;
+    }
+
+    const address = typeof body.address === 'string' ? body.address.trim().slice(0, 200) : '';
+    if (address.length < 3) {
+      res.status(400).json({ error: 'Informe seu endereço na ficha de inscrição.' });
+      return;
+    }
+
+    const avatarUrl = typeof body.avatarUrl === 'string' ? body.avatarUrl.trim() : user.avatarUrl;
     if (!isSafeImageUrl(avatarUrl)) {
       res.status(400).json({ error: 'Formato de foto inválido ou muito grande.' });
       return;
     }
 
-    if (db.users.some((u) => u.username.toLowerCase() === username)) {
-      res.status(409).json({
-        error: `O login "${username}" já está cadastrado na plataforma.`,
+    const rawHealth = (body.health && typeof body.health === 'object'
+      ? body.health
+      : {}) as Record<string, unknown>;
+    const emergencyContact =
+      typeof rawHealth.emergencyContact === 'string'
+        ? rawHealth.emergencyContact.trim().slice(0, 120)
+        : '';
+    if (emergencyContact.length < 3) {
+      res.status(400).json({
+        error: 'Informe um contato de emergência válido na sua ficha.',
       });
       return;
     }
 
     const dominantFoot: DominantFoot = VALID_FEET.includes(body.dominantFoot as DominantFoot)
       ? (body.dominantFoot as DominantFoot)
-      : 'Destro';
-    const preferredPosition: FutsalPosition = VALID_POSITIONS.includes(
-      body.preferredPosition as FutsalPosition,
-    )
-      ? (body.preferredPosition as FutsalPosition)
-      : 'Ala Direito';
-
-    const rawHealth = (body.health && typeof body.health === 'object'
-      ? body.health
-      : {}) as Record<string, unknown>;
-
+      : user.dominantFoot || 'Destro';
+    const preferredPosition =
+      typeof body.preferredPosition === 'string' && body.preferredPosition.trim()
+        ? body.preferredPosition.trim().slice(0, 60)
+        : user.preferredPosition || 'Ala Direito';
+    const playStyle =
+      typeof body.playStyle === 'string' && body.playStyle.trim()
+        ? body.playStyle.trim().slice(0, 80)
+        : user.playStyle || 'Ala veloz / 1x1';
     const bloodType: BloodType = VALID_BLOOD_TYPES.includes(rawHealth.bloodType as BloodType)
       ? (rawHealth.bloodType as BloodType)
-      : 'Não informado';
+      : user.health.bloodType || 'Não informado';
+    const selfSkills = normalizeSkills(body.selfSkills, user.selfSkills);
 
-    const defaultSkills: SkillRatings = {
-      habilidade: 7,
-      preparoFisico: 7,
-      chute: 7,
-      defesa: 7,
-      ataque: 7,
+    user.name = name;
+    user.phone = phone;
+    user.avatarUrl = avatarUrl;
+    user.address = address;
+    user.dominantFoot = dominantFoot;
+    user.preferredPosition = preferredPosition;
+    user.playStyle = playStyle;
+    user.health = {
+      emergencyContact,
+      healthPlan:
+        typeof rawHealth.healthPlan === 'string'
+          ? rawHealth.healthPlan.trim().slice(0, 100) || 'Não informado'
+          : user.health.healthPlan || 'Não informado',
+      bloodType,
+      healthIssues:
+        typeof rawHealth.healthIssues === 'string'
+          ? rawHealth.healthIssues.trim().slice(0, 250) || 'Nenhum'
+          : user.health.healthIssues || 'Nenhum',
+      continuousMedication:
+        typeof rawHealth.continuousMedication === 'string'
+          ? rawHealth.continuousMedication.trim().slice(0, 250) || 'Nenhum'
+          : user.health.continuousMedication || 'Nenhum',
     };
-    const selfSkills = normalizeSkills(body.selfSkills, defaultSkills);
-    const adminSkills = normalizeSkills(body.adminSkills, selfSkills);
-    const { hash, salt } = hashPin(pin);
-
-    const newUser: StoredUser = {
-      id: `usr-${crypto.randomUUID().slice(0, 8)}`,
-      username,
-      name,
-      role: 'player',
-      active: true,
-      avatarUrl,
-      address: typeof body.address === 'string' ? body.address.trim().slice(0, 200) : '',
-      dominantFoot,
-      preferredPosition,
-      health: {
-        emergencyContact:
-          typeof rawHealth.emergencyContact === 'string'
-            ? rawHealth.emergencyContact.trim().slice(0, 120)
-            : '',
-        healthPlan:
-          typeof rawHealth.healthPlan === 'string'
-            ? rawHealth.healthPlan.trim().slice(0, 100)
-            : '',
-        bloodType,
-        healthIssues:
-          typeof rawHealth.healthIssues === 'string'
-            ? rawHealth.healthIssues.trim().slice(0, 250)
-            : 'Nenhum',
-        continuousMedication:
-          typeof rawHealth.continuousMedication === 'string'
-            ? rawHealth.continuousMedication.trim().slice(0, 250)
-            : 'Nenhum',
-      },
-      selfSkills,
-      adminSkills,
-      finalRating: computeFinalRating(adminSkills),
-      adminReviewed: true,
-      createdAt: new Date().toISOString(),
-      pinHash: hash,
-      pinSalt: salt,
-    };
-
-    db.users.push(newUser);
-
-    const requestedGroupIds = Array.isArray(body.groupIds)
-      ? body.groupIds.filter((gid): gid is string => typeof gid === 'string')
-      : [];
-    const memberRole: UserRole = body.role === 'admin' ? 'admin' : 'player';
-    const addedGroupIds: string[] = [];
-
-    for (const gid of requestedGroupIds) {
-      if (!adminGroupIds.has(gid)) continue;
-      const group = db.groups.find((g) => g.id === gid);
-      if (!group) continue;
-      if (!group.members.some((m) => m.playerId === newUser.id)) {
-        group.members.push({
-          playerId: newUser.id,
-          role: memberRole,
-          active: true,
-          adminSkills,
-          finalRating: computeFinalRating(adminSkills),
-          adminReviewed: true,
-          joinedAt: new Date().toISOString(),
-        });
-        addedGroupIds.push(gid);
-      }
+    user.selfSkills = selfSkills;
+    if (!user.adminReviewed) {
+      user.adminSkills = { ...selfSkills };
+      user.finalRating = computeFinalRating(selfSkills);
     }
+    user.profileCompleted = true;
 
     saveDb(db);
-    res.status(201).json({ user: sanitizeUser(newUser), addedGroupIds });
+    res.json({ user: sanitizeUser(user) });
   });
 
   // ==========================================
-  // PENDING ACCOUNT APPROVALS (ADMIN ONLY)
+  // PELADAS FIXAS (AUTHENTICATED ACCESS)
   // ==========================================
 
-  app.get('/api/pending-users', requireAuth, (req: AuthenticatedRequest, res) => {
-    const requesterId = req.session!.sub;
+  app.get('/api/groups', (req, res) => {
     const db = getDb();
-    const requester = db.users.find((u) => u.id === requesterId && u.active);
-    if (!requester) {
-      res.status(401).json({ error: 'Usuário inválido ou inativo.' });
-      return;
-    }
-
-    const adminGroupIds = getAdminGroupIds(db, requesterId);
-    if (adminGroupIds.size === 0) {
-      res.json({ pendingUsers: [] });
-      return;
-    }
-
-    const pendingUsers = buildPendingUsersForAdmin(db, adminGroupIds);
-    res.json({ pendingUsers });
-  });
-
-  app.post('/api/pending-users/:userId/approve', requireAuth, (req: AuthenticatedRequest, res) => {
-    const requesterId = req.session!.sub;
-    const targetUserId = String(req.params.userId);
-    const db = getDb();
-    const requester = db.users.find((u) => u.id === requesterId && u.active);
-    if (!requester) {
-      res.status(401).json({ error: 'Usuário inválido ou inativo.' });
-      return;
-    }
-
-    const adminGroupIds = getAdminGroupIds(db, requesterId);
-    if (adminGroupIds.size === 0) {
-      res.status(403).json({
-        error: 'Apenas administradores de pelada podem aprovar novos cadastros.',
-      });
-      return;
-    }
-
-    const targetUser = db.users.find((u) => u.id === targetUserId);
-    if (!targetUser || targetUser.approvalStatus !== 'pending') {
-      res.status(404).json({
-        error: 'Solicitação de cadastro pendente não encontrada.',
-      });
-      return;
-    }
-
-    const body = req.body as Record<string, unknown>;
-    const rawGroupIds = Array.isArray(body.groupIds)
-      ? body.groupIds.filter((gid): gid is string => typeof gid === 'string')
-      : typeof body.groupId === 'string' && body.groupId.trim()
-        ? [body.groupId.trim()]
-        : [];
-    const uniqueGroupIds = Array.from(new Set(rawGroupIds));
-
-    if (uniqueGroupIds.length === 0) {
-      res.status(400).json({
-        error: 'Indique pelo menos uma pelada fixa para o peladeiro fazer parte.',
-      });
-      return;
-    }
-
-    for (const gid of uniqueGroupIds) {
-      if (!adminGroupIds.has(gid)) {
-        res.status(403).json({
-          error: 'Você só pode indicar peladas das quais é administrador.',
-        });
-        return;
-      }
-    }
-
-    const assignedRole: UserRole = body.role === 'admin' ? 'admin' : 'player';
-    targetUser.active = true;
-    targetUser.approvalStatus = 'approved';
-
-    const addedGroupIds: string[] = [];
-    for (const gid of uniqueGroupIds) {
-      const group = db.groups.find((g) => g.id === gid);
-      if (!group) continue;
-      const existingMember = group.members.find((m) => m.playerId === targetUser.id);
-      if (existingMember) {
-        existingMember.active = true;
-        existingMember.role = assignedRole;
-      } else {
-        const skills = { ...targetUser.selfSkills };
-        group.members.push({
-          playerId: targetUser.id,
-          role: assignedRole,
-          active: true,
-          adminSkills: skills,
-          finalRating: computeFinalRating(skills),
-          adminReviewed: true,
-          joinedAt: new Date().toISOString(),
-        });
-      }
-      addedGroupIds.push(gid);
-    }
-
-    saveDb(db);
-    res.json({
-      user: sanitizeUser(targetUser),
-      addedGroupIds,
-    });
-  });
-
-  app.post('/api/pending-users/:userId/reject', requireAuth, (req: AuthenticatedRequest, res) => {
-    const requesterId = req.session!.sub;
-    const targetUserId = String(req.params.userId);
-    const db = getDb();
-    const requester = db.users.find((u) => u.id === requesterId && u.active);
-    if (!requester) {
-      res.status(401).json({ error: 'Usuário inválido ou inativo.' });
-      return;
-    }
-
-    const adminGroupIds = getAdminGroupIds(db, requesterId);
-    if (adminGroupIds.size === 0) {
-      res.status(403).json({
-        error: 'Apenas administradores podem recusar solicitações de cadastro.',
-      });
-      return;
-    }
-
-    const targetUser = db.users.find((u) => u.id === targetUserId);
-    if (!targetUser || targetUser.approvalStatus !== 'pending') {
-      res.status(404).json({
-        error: 'Solicitação de cadastro pendente não encontrada.',
-      });
-      return;
-    }
-
-    const reqIds = Array.isArray(targetUser.requestedGroupIds)
-      ? targetUser.requestedGroupIds
-      : [];
-    if (reqIds.length > 0 && !reqIds.some((gid) => adminGroupIds.has(gid))) {
-      res.status(403).json({
-        error: 'Apenas administradores da pelada indicada podem recusar esta solicitação.',
-      });
-      return;
-    }
-
-    targetUser.active = false;
-    targetUser.approvalStatus = 'rejected';
-    saveDb(db);
-    res.json({ rejectedId: targetUser.id });
-  });
-
-  // ==========================================
-  // PELADAS FIXAS (MULTI-GROUP HUB & SETTINGS)
-  // ==========================================
-
-  // List all fixed peladas (first page for authenticated users)
-  app.get('/api/groups', requireAuth, (req: AuthenticatedRequest, res) => {
-    const db = getDb();
+    const user = requireAuthUser(db, req, res, { requireCompletedProfile: false });
+    if (!user) return;
     syncRecurringPeladas(db);
-    const groups = buildGroupSummaries(db, req.session!.sub);
+    const groups = buildGroupSummaries(db, user.id);
     res.json({ groups });
   });
 
-  // Create a new fixed pelada — ANY authenticated user can create and becomes Admin of THAT pelada!
-  app.post('/api/groups', requireAuth, (req: AuthenticatedRequest, res) => {
-    const userId = req.session!.sub;
+  // Lookup player globally by phone number (authenticated)
+  app.post('/api/players/lookup', (req, res) => {
     const db = getDb();
-    const creator = db.users.find((u) => u.id === userId && u.active);
-    if (!creator) {
-      res.status(401).json({ error: 'Usuário inválido ou inativo.' });
+    const actor = requireAuthUser(db, req, res);
+    if (!actor) return;
+    const phone = normalizePhone(String(req.body?.phone || ''));
+    if (!isValidPhone(phone)) {
+      res.status(400).json({ error: 'Informe um número de telefone válido com DDD.' });
+      return;
+    }
+    const user = db.users.find((u) => normalizePhone(u.phone) === phone && u.active);
+    if (!user) {
+      res.json({ found: false });
+      return;
+    }
+    res.json({ found: true, user: sanitizeUser(user) });
+  });
+
+  // Create a new fixed pelada — authenticated creator becomes OWNER and sets actionPassword
+  app.post('/api/groups', (req, res) => {
+    const db = getDb();
+    const creator = requireAuthUser(db, req, res, { requireCompletedProfile: true });
+    if (!creator) return;
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+      string,
+      unknown
+    >;
+
+    const name = typeof body.name === 'string' ? body.name.trim().slice(0, 100) : '';
+    if (name.length < 2) {
+      res.status(400).json({ error: 'Informe um nome válido para a pelada.' });
       return;
     }
 
-    const body = req.body as Record<string, unknown>;
-    const name = typeof body.name === 'string' ? body.name.trim().slice(0, 100) : '';
-    if (name.length < 2) {
-      res.status(400).json({ error: 'Informe um nome válido para a pelada fixa.' });
+    const actionPassword =
+      typeof body.actionPassword === 'string' ? body.actionPassword.trim() : '';
+    if (actionPassword.length < 4 || actionPassword.length > 40) {
+      res.status(400).json({
+        error: 'Crie uma senha de alteração com pelo menos 4 caracteres.',
+      });
       return;
     }
+
+    const sportType: SportType = isValidSportType(body.sportType)
+      ? body.sportType
+      : 'futsal';
+    const sportCfg = getSportConfig(sportType);
 
     const description =
       typeof body.description === 'string' ? body.description.trim().slice(0, 240) : '';
@@ -962,30 +903,43 @@ export function createApp() {
     const location =
       typeof body.location === 'string' && body.location.trim()
         ? body.location.trim().slice(0, 120)
-        : 'Quadra Principal';
+        : sportCfg.venueLabel;
     const teamCount = Math.max(2, Math.min(6, Number(body.teamCount) || 2));
-    const playersPerTeam = Math.max(3, Math.min(10, Number(body.playersPerTeam) || 5));
+    const playersPerTeam = Math.max(
+      3,
+      Math.min(11, Number(body.playersPerTeam) || sportCfg.defaultPlayersPerTeam),
+    );
     const autoSchedule = body.autoSchedule === undefined ? true : Boolean(body.autoSchedule);
 
+    const { hash, salt } = hashActionPassword(actionPassword);
     const creatorSkills = { ...creator.selfSkills };
-    const newGroup: PeladaGroup = {
+    const newGroup: StoredGroup = {
       id: `grp-${crypto.randomUUID().slice(0, 8)}`,
       name,
       description,
+      sportType,
       dayOfWeek,
       time,
       location,
       teamCount,
       playersPerTeam,
       autoSchedule,
+      ownerId: creator.id,
+      actionPasswordHash: hash,
+      actionPasswordSalt: salt,
       createdBy: creator.id,
       createdAt: new Date().toISOString(),
       members: [
         {
           playerId: creator.id,
-          role: 'admin',
+          role: 'owner',
+          approvalStatus: 'approved',
           active: true,
-          adminSkills: creatorSkills,
+          dominantFoot: creator.dominantFoot || 'Destro',
+          preferredPosition: sportCfg.defaultPosition,
+          playStyle: sportCfg.defaultPlayStyle,
+          selfSkills: { ...creatorSkills },
+          adminSkills: { ...creatorSkills },
           finalRating: computeFinalRating(creatorSkills),
           adminReviewed: true,
           joinedAt: new Date().toISOString(),
@@ -997,61 +951,332 @@ export function createApp() {
     syncRecurringPeladas(db);
     saveDb(db);
 
-    const summary = buildGroupSummaries(db, userId).find((g) => g.id === newGroup.id);
-    res.status(201).json({ group: newGroup, summary });
+    const summary = buildGroupSummaries(db, creator.id).find((g) => g.id === newGroup.id);
+    res.status(201).json({
+      group: sanitizeGroup(newGroup),
+      summary,
+      actor: sanitizeUser(creator),
+    });
   });
 
-  // Join an existing fixed pelada as a regular player
-  app.post('/api/groups/:groupId/join', requireAuth, (req: AuthenticatedRequest, res) => {
-    const groupId = String(req.params.groupId);
-    const userId = req.session!.sub;
+  // Setup or update pelada action password
+  app.post('/api/groups/:groupId/setup-password', (req, res) => {
     const db = getDb();
-    const user = db.users.find((u) => u.id === userId && u.active);
-    if (!user) {
-      res.status(401).json({ error: 'Usuário inválido ou inativo.' });
+    const actorId = getActorId(req);
+    const ctx = getGroupActorContext(db, String(req.params.groupId), actorId, res, {
+      requireAdmin: true,
+    });
+    if (!ctx) return;
+
+    const { group, membership } = ctx;
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+      string,
+      unknown
+    >;
+    const newPassword =
+      typeof body.newPassword === 'string'
+        ? body.newPassword.trim()
+        : typeof body.actionPassword === 'string'
+          ? body.actionPassword.trim()
+          : '';
+
+    if (newPassword.length < 4 || newPassword.length > 40) {
+      res.status(400).json({
+        error: 'A senha da pelada deve ter entre 4 e 40 caracteres.',
+      });
       return;
     }
+
+    const alreadyHasPassword = Boolean(group.actionPasswordHash && group.actionPasswordSalt);
+    if (alreadyHasPassword) {
+      if (!isOwnerMember(group, membership)) {
+        res.status(403).json({
+          error: 'Apenas o dono da pelada pode alterar a senha já configurada.',
+        });
+        return;
+      }
+      const currentPassword =
+        typeof body.currentPassword === 'string' ? body.currentPassword.trim() : '';
+      if (!verifyActionPassword(currentPassword, group.actionPasswordHash, group.actionPasswordSalt)) {
+        res.status(403).json({ error: 'Senha atual incorreta.' });
+        return;
+      }
+    }
+
+    const { hash, salt } = hashActionPassword(newPassword);
+    group.actionPasswordHash = hash;
+    group.actionPasswordSalt = salt;
+    saveDb(db);
+    res.json(buildGroupWorkspace(db, group));
+  });
+
+  // Request enrollment in this pelada (requires completed Ficha; enters as PENDING until Owner/Admin approves)
+  app.post('/api/groups/:groupId/join', (req, res) => {
+    const groupId = String(req.params.groupId);
+    const db = getDb();
+    const user = requireAuthUser(db, req, res, { requireCompletedProfile: true });
+    if (!user) return;
 
     const group = db.groups.find((g) => g.id === groupId);
     if (!group) {
-      res.status(404).json({ error: 'Pelada fixa não encontrada.' });
+      res.status(404).json({ error: 'Pelada não encontrada.' });
       return;
     }
 
-    const existing = group.members.find((m) => m.playerId === userId);
+    const sportType: SportType = isValidSportType(group.sportType)
+      ? group.sportType
+      : 'futsal';
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+      string,
+      unknown
+    >;
+
+    const dominantFoot: DominantFoot = VALID_FEET.includes(body.dominantFoot as DominantFoot)
+      ? (body.dominantFoot as DominantFoot)
+      : user.dominantFoot || 'Destro';
+    const preferredPosition = normalizePositionForSport(
+      body.preferredPosition ?? user.preferredPosition,
+      sportType,
+    );
+    const playStyle = normalizePlayStyleForSport(body.playStyle ?? user.playStyle, sportType);
+    const selfSkills = normalizeSkills(body.selfSkills, user.selfSkills);
+
+    const existing = group.members.find((m) => m.playerId === user.id);
     if (existing) {
+      if (existing.approvalStatus === 'approved' && existing.active) {
+        saveDb(db);
+        res.json({
+          status: 'approved',
+          workspace: buildGroupWorkspace(db, group),
+          actor: sanitizeUser(user),
+        });
+        return;
+      }
       existing.active = true;
+      existing.approvalStatus = 'pending';
+      existing.isGuestInvite = false;
+      existing.invitedById = undefined;
+      existing.invitedByName = undefined;
+      existing.inviteNote = undefined;
+      existing.dominantFoot = dominantFoot;
+      existing.preferredPosition = preferredPosition;
+      existing.playStyle = playStyle;
+      existing.selfSkills = selfSkills;
+      existing.adminSkills = { ...selfSkills };
+      existing.finalRating = computeFinalRating(selfSkills);
+      existing.adminReviewed = false;
     } else {
-      const skills = { ...user.selfSkills };
       group.members.push({
-        playerId: userId,
+        playerId: user.id,
         role: 'player',
+        approvalStatus: 'pending',
         active: true,
-        adminSkills: skills,
-        finalRating: computeFinalRating(skills),
+        dominantFoot,
+        preferredPosition,
+        playStyle,
+        selfSkills,
+        adminSkills: { ...selfSkills },
+        finalRating: computeFinalRating(selfSkills),
         adminReviewed: false,
+        isGuestInvite: false,
         joinedAt: new Date().toISOString(),
       });
     }
 
     saveDb(db);
-    res.json({ workspace: buildGroupWorkspace(db, group) });
+    res.json({
+      status: 'pending',
+      workspace: buildGroupWorkspace(db, group),
+      actor: sanitizeUser(user),
+    });
   });
 
-  // Full isolated workspace for a fixed pelada
-  app.get('/api/groups/:groupId', requireAuth, (req: AuthenticatedRequest, res) => {
+  // Invite a guest using the exact Registration Ficha format (any approved member -> goes to Owner/Admin for approval)
+  app.post('/api/groups/:groupId/invite', (req, res) => {
+    const groupId = String(req.params.groupId);
     const db = getDb();
-    syncRecurringPeladas(db);
-    const ctx = getGroupContext(db, String(req.params.groupId), req.session!.sub, res);
+    const inviter = requireAuthUser(db, req, res, { requireCompletedProfile: true });
+    if (!inviter) return;
+
+    const ctx = getGroupActorContext(db, groupId, inviter.id, res);
     if (!ctx) return;
 
-    res.json(buildGroupWorkspace(db, ctx.group));
+    const { group } = ctx;
+    const sportType: SportType = isValidSportType(group.sportType)
+      ? group.sportType
+      : 'futsal';
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+      string,
+      unknown
+    >;
+
+    const guestName =
+      typeof body.name === 'string' ? body.name.trim().replace(/\s+/g, ' ').slice(0, 80) : '';
+    if (guestName.length < 2) {
+      res.status(400).json({ error: 'Informe o nome completo do convidado.' });
+      return;
+    }
+
+    const guestPhone = normalizePhone(String(body.phone || ''));
+    if (!isValidPhone(guestPhone)) {
+      res.status(400).json({ error: 'Informe o telefone com DDD do convidado.' });
+      return;
+    }
+
+    const address = typeof body.address === 'string' ? body.address.trim().slice(0, 200) : '';
+    if (address.length < 3) {
+      res.status(400).json({ error: 'Informe o endereço do convidado na ficha de convite.' });
+      return;
+    }
+
+    const rawHealth = (body.health && typeof body.health === 'object'
+      ? body.health
+      : {}) as Record<string, unknown>;
+    const emergencyContact =
+      typeof rawHealth.emergencyContact === 'string'
+        ? rawHealth.emergencyContact.trim().slice(0, 120)
+        : '';
+    if (emergencyContact.length < 3) {
+      res.status(400).json({
+        error: 'Informe um contato de emergência válido na ficha do convidado.',
+      });
+      return;
+    }
+
+    const avatarUrl = typeof body.avatarUrl === 'string' ? body.avatarUrl.trim() : '';
+    if (!isSafeImageUrl(avatarUrl)) {
+      res.status(400).json({ error: 'Formato de foto inválido ou muito grande.' });
+      return;
+    }
+
+    const dominantFoot: DominantFoot = VALID_FEET.includes(body.dominantFoot as DominantFoot)
+      ? (body.dominantFoot as DominantFoot)
+      : 'Destro';
+    const preferredPosition = normalizePositionForSport(body.preferredPosition, sportType);
+    const playStyle = normalizePlayStyleForSport(body.playStyle, sportType);
+    const defaultSkills: SkillRatings = {
+      habilidade: 7,
+      preparoFisico: 7,
+      chute: 7,
+      defesa: 7,
+      ataque: 7,
+    };
+    const selfSkills = normalizeSkills(body.selfSkills, defaultSkills);
+    const bloodType: BloodType = VALID_BLOOD_TYPES.includes(rawHealth.bloodType as BloodType)
+      ? (rawHealth.bloodType as BloodType)
+      : 'Não informado';
+    const inviteNote =
+      typeof body.inviteNote === 'string' ? body.inviteNote.trim().slice(0, 160) : undefined;
+
+    let guestUser = db.users.find(
+      (u) => normalizePhone(u.phone) === guestPhone && u.active,
+    );
+
+    if (!guestUser) {
+      guestUser = createProfileRecord({
+        name: guestName,
+        phone: guestPhone,
+        avatarUrl,
+        address,
+        dominantFoot,
+        preferredPosition,
+        playStyle,
+        health: {
+          emergencyContact,
+          healthPlan:
+            typeof rawHealth.healthPlan === 'string'
+              ? rawHealth.healthPlan.trim().slice(0, 100) || 'Não informado'
+              : 'Não informado',
+          bloodType,
+          healthIssues:
+            typeof rawHealth.healthIssues === 'string'
+              ? rawHealth.healthIssues.trim().slice(0, 250) || 'Nenhum'
+              : 'Nenhum',
+          continuousMedication:
+            typeof rawHealth.continuousMedication === 'string'
+              ? rawHealth.continuousMedication.trim().slice(0, 250) || 'Nenhum'
+              : 'Nenhum',
+        },
+        selfSkills,
+        adminSkills: selfSkills,
+      });
+      guestUser.profileCompleted = true;
+      guestUser.adminReviewed = false;
+      db.users.push(guestUser);
+    }
+
+    const existingMember = group.members.find((m) => m.playerId === guestUser!.id);
+    if (existingMember) {
+      if (existingMember.approvalStatus === 'approved' && existingMember.active) {
+        res.status(409).json({ error: 'Este peladeiro já faz parte desta pelada.' });
+        return;
+      }
+      if (existingMember.approvalStatus === 'pending' && existingMember.active) {
+        res.status(409).json({
+          error: 'Este peladeiro já está na fila aguardando aprovação do dono/admin.',
+        });
+        return;
+      }
+      existingMember.active = true;
+      existingMember.approvalStatus = 'pending';
+      existingMember.dominantFoot = dominantFoot;
+      existingMember.preferredPosition = preferredPosition;
+      existingMember.playStyle = playStyle;
+      existingMember.selfSkills = selfSkills;
+      existingMember.adminSkills = { ...selfSkills };
+      existingMember.finalRating = computeFinalRating(selfSkills);
+      existingMember.adminReviewed = false;
+      existingMember.isGuestInvite = true;
+      existingMember.invitedById = inviter.id;
+      existingMember.invitedByName = inviter.name;
+      existingMember.inviteNote = inviteNote;
+    } else {
+      group.members.push({
+        playerId: guestUser.id,
+        role: 'player',
+        approvalStatus: 'pending',
+        active: true,
+        dominantFoot,
+        preferredPosition,
+        playStyle,
+        selfSkills,
+        adminSkills: { ...selfSkills },
+        finalRating: computeFinalRating(selfSkills),
+        adminReviewed: false,
+        isGuestInvite: true,
+        invitedById: inviter.id,
+        invitedByName: inviter.name,
+        inviteNote,
+        joinedAt: new Date().toISOString(),
+      });
+    }
+
+    saveDb(db);
+    res.status(201).json({
+      workspace: buildGroupWorkspace(db, group),
+    });
   });
 
-  // Update fixed pelada settings (group admin only)
-  app.put('/api/groups/:groupId', requireAuth, (req: AuthenticatedRequest, res) => {
+  // Full isolated workspace for a pelada (authenticated access)
+  app.get('/api/groups/:groupId', (req, res) => {
     const db = getDb();
-    const ctx = getGroupContext(db, String(req.params.groupId), req.session!.sub, res, true);
+    const user = requireAuthUser(db, req, res, { requireCompletedProfile: true });
+    if (!user) return;
+    const group = db.groups.find((g) => g.id === String(req.params.groupId));
+    if (!group) {
+      res.status(404).json({ error: 'Pelada não encontrada.' });
+      return;
+    }
+    syncRecurringPeladas(db);
+    res.json(buildGroupWorkspace(db, group));
+  });
+
+  // Update fixed pelada settings (owner or admin)
+  app.put('/api/groups/:groupId', (req, res) => {
+    const db = getDb();
+    const ctx = getGroupActorContext(db, String(req.params.groupId), getActorId(req), res, {
+      requireAdmin: true,
+    });
     if (!ctx) return;
 
     const body = req.body as Record<string, unknown>;
@@ -1062,6 +1287,9 @@ export function createApp() {
     }
     if (typeof body.description === 'string') {
       group.description = body.description.trim().slice(0, 240);
+    }
+    if (isValidSportType(body.sportType)) {
+      group.sportType = body.sportType;
     }
     if (body.dayOfWeek !== undefined) {
       group.dayOfWeek = Math.max(0, Math.min(6, Number(body.dayOfWeek) || 0));
@@ -1076,7 +1304,7 @@ export function createApp() {
       group.teamCount = Math.max(2, Math.min(6, Number(body.teamCount) || 2));
     }
     if (body.playersPerTeam !== undefined) {
-      group.playersPerTeam = Math.max(3, Math.min(10, Number(body.playersPerTeam) || 5));
+      group.playersPerTeam = Math.max(3, Math.min(11, Number(body.playersPerTeam) || 5));
     }
     if (typeof body.autoSchedule === 'boolean') {
       group.autoSchedule = body.autoSchedule;
@@ -1087,10 +1315,12 @@ export function createApp() {
     res.json(buildGroupWorkspace(db, group));
   });
 
-  // Delete fixed pelada (group admin only)
-  app.delete('/api/groups/:groupId', requireAuth, (req: AuthenticatedRequest, res) => {
+  // Delete fixed pelada (OWNER ONLY)
+  app.delete('/api/groups/:groupId', (req, res) => {
     const db = getDb();
-    const ctx = getGroupContext(db, String(req.params.groupId), req.session!.sub, res, true);
+    const ctx = getGroupActorContext(db, String(req.params.groupId), getActorId(req), res, {
+      requireOwner: true,
+    });
     if (!ctx) return;
 
     const groupId = ctx.group.id;
@@ -1102,37 +1332,58 @@ export function createApp() {
   });
 
   // ==========================================
-  // GROUP MEMBERS, ADMINS ELECTION & HEALTH
+  // GROUP MEMBERS, APPROVALS, ADMINS & SKILLS
   // ==========================================
 
-  // Add existing user OR create a new user directly into this pelada (group admin only)
-  app.post('/api/groups/:groupId/members', requireAuth, (req: AuthenticatedRequest, res) => {
+  // Insert existing OR new athlete directly into pelada (requires Owner/Admin + actionPassword!)
+  app.post('/api/groups/:groupId/members', (req, res) => {
     const db = getDb();
-    const ctx = getGroupContext(db, String(req.params.groupId), req.session!.sub, res, true);
+    const ctx = getGroupActorContext(db, String(req.params.groupId), getActorId(req), res, {
+      requireAdmin: true,
+    });
     if (!ctx) return;
 
-    const { group } = ctx;
-    const body = req.body as Record<string, unknown>;
-    const role: UserRole = body.role === 'admin' ? 'admin' : 'player';
+    const { group, membership: requesterMembership } = ctx;
+    if (!verifyGroupActionPassword(group, req, res)) return;
 
-    // Mode 1: Add existing platform user
+    const body = req.body as Record<string, unknown>;
+    const canElectAdmin = isOwnerMember(group, requesterMembership);
+    const requestedRole: UserRole =
+      body.role === 'admin' && canElectAdmin ? 'admin' : 'player';
+    const sportType: SportType = isValidSportType(group.sportType)
+      ? group.sportType
+      : 'futsal';
+    const sportCfg = getSportConfig(sportType);
+
+    // Mode 1: Add existing platform user by id
     if (typeof body.existingUserId === 'string' && body.existingUserId.trim()) {
       const targetUser = db.users.find((u) => u.id === body.existingUserId && u.active);
       if (!targetUser) {
-        res.status(404).json({ error: 'Usuário não encontrado no sistema.' });
+        res.status(404).json({ error: 'Atleta não encontrado no sistema.' });
         return;
       }
       const existingMember = group.members.find((m) => m.playerId === targetUser.id);
       if (existingMember) {
         existingMember.active = true;
-        existingMember.role = role;
+        existingMember.approvalStatus = 'approved';
+        if (existingMember.role !== 'owner' && canElectAdmin) {
+          existingMember.role = requestedRole;
+        }
       } else {
         const skills = { ...targetUser.selfSkills };
         group.members.push({
           playerId: targetUser.id,
-          role,
+          role: requestedRole,
+          approvalStatus: 'approved',
           active: true,
-          adminSkills: skills,
+          dominantFoot: targetUser.dominantFoot || 'Destro',
+          preferredPosition: normalizePositionForSport(
+            body.preferredPosition || targetUser.preferredPosition,
+            sportType,
+          ),
+          playStyle: normalizePlayStyleForSport(body.playStyle, sportType),
+          selfSkills: { ...skills },
+          adminSkills: { ...skills },
           finalRating: computeFinalRating(skills),
           adminReviewed: true,
           joinedAt: new Date().toISOString(),
@@ -1143,57 +1394,26 @@ export function createApp() {
       return;
     }
 
-    // Mode 2: Create a brand-new user account and add to this pelada
-    const username = typeof body.username === 'string'
-      ? body.username.trim().toLowerCase()
-      : '';
+    // Mode 2: Create/link by phone + name
     const name = typeof body.name === 'string' ? body.name.trim() : '';
-    const pin = typeof body.pin === 'string' ? body.pin.trim() : '';
-
-    if (!/^[a-z0-9._-]{2,30}$/.test(username)) {
-      res.status(400).json({
-        error: 'Login inválido. Use 2 a 30 caracteres (letras minúsculas, números, ponto ou underline).',
-      });
-      return;
-    }
-    if (name.length < 2 || name.length > 80) {
-      res.status(400).json({ error: 'Informe o nome completo do peladeiro.' });
-      return;
-    }
-    if (!/^\d{6}$/.test(pin)) {
-      res.status(400).json({ error: 'A senha deve conter exatamente 6 dígitos numéricos.' });
+    const phone = normalizePhone(String(body.phone || ''));
+    if (!isValidPhone(phone)) {
+      res.status(400).json({ error: 'Informe um número de telefone válido com DDD.' });
       return;
     }
 
-    const avatarUrl = typeof body.avatarUrl === 'string' ? body.avatarUrl.trim() : '';
-    if (!isSafeImageUrl(avatarUrl)) {
-      res.status(400).json({ error: 'Formato de foto inválido ou muito grande.' });
-      return;
-    }
-
-    if (db.users.some((u) => u.username.toLowerCase() === username)) {
-      res.status(409).json({
-        error: `O login "${username}" já está cadastrado. Use a opção "Adicionar atleta já cadastrado".`,
-      });
-      return;
-    }
+    const existingByPhone = db.users.find(
+      (u) => normalizePhone(u.phone) === phone && u.active,
+    );
 
     const dominantFoot: DominantFoot = VALID_FEET.includes(body.dominantFoot as DominantFoot)
       ? (body.dominantFoot as DominantFoot)
-      : 'Destro';
-    const preferredPosition: FutsalPosition = VALID_POSITIONS.includes(
-      body.preferredPosition as FutsalPosition,
-    )
-      ? (body.preferredPosition as FutsalPosition)
-      : 'Ala Direito';
-
-    const rawHealth = (body.health && typeof body.health === 'object'
-      ? body.health
-      : {}) as Record<string, unknown>;
-
-    const bloodType: BloodType = VALID_BLOOD_TYPES.includes(rawHealth.bloodType as BloodType)
-      ? (rawHealth.bloodType as BloodType)
-      : 'Não informado';
+      : existingByPhone?.dominantFoot || 'Destro';
+    const preferredPosition = normalizePositionForSport(
+      body.preferredPosition,
+      sportType,
+    );
+    const playStyle = normalizePlayStyleForSport(body.playStyle, sportType);
 
     const defaultSkills: SkillRatings = {
       habilidade: 7,
@@ -1204,18 +1424,66 @@ export function createApp() {
     };
     const selfSkills = normalizeSkills(body.selfSkills, defaultSkills);
     const adminSkills = normalizeSkills(body.adminSkills, selfSkills);
-    const { hash, salt } = hashPin(pin);
 
-    const newUser: StoredUser = {
-      id: `usr-${crypto.randomUUID().slice(0, 8)}`,
-      username,
+    if (existingByPhone) {
+      const existingMember = group.members.find((m) => m.playerId === existingByPhone.id);
+      if (existingMember) {
+        existingMember.active = true;
+        existingMember.approvalStatus = 'approved';
+        existingMember.dominantFoot = dominantFoot;
+        existingMember.preferredPosition = preferredPosition;
+        existingMember.playStyle = playStyle;
+        existingMember.selfSkills = selfSkills;
+        existingMember.adminSkills = adminSkills;
+        existingMember.finalRating = computeFinalRating(adminSkills);
+        existingMember.adminReviewed = true;
+      } else {
+        group.members.push({
+          playerId: existingByPhone.id,
+          role: requestedRole,
+          approvalStatus: 'approved',
+          active: body.active === undefined ? true : Boolean(body.active),
+          dominantFoot,
+          preferredPosition,
+          playStyle,
+          selfSkills,
+          adminSkills,
+          finalRating: computeFinalRating(adminSkills),
+          adminReviewed: true,
+          joinedAt: new Date().toISOString(),
+        });
+      }
+      saveDb(db);
+      res.status(201).json(buildGroupWorkspace(db, group));
+      return;
+    }
+
+    if (name.length < 2 || name.length > 80) {
+      res.status(400).json({ error: 'Informe o nome completo do peladeiro.' });
+      return;
+    }
+
+    const avatarUrl = typeof body.avatarUrl === 'string' ? body.avatarUrl.trim() : '';
+    if (!isSafeImageUrl(avatarUrl)) {
+      res.status(400).json({ error: 'Formato de foto inválido ou muito grande.' });
+      return;
+    }
+
+    const rawHealth = (body.health && typeof body.health === 'object'
+      ? body.health
+      : {}) as Record<string, unknown>;
+    const bloodType: BloodType = VALID_BLOOD_TYPES.includes(rawHealth.bloodType as BloodType)
+      ? (rawHealth.bloodType as BloodType)
+      : 'Não informado';
+
+    const newUser = createProfileRecord({
       name,
-      role: 'player',
-      active: true,
+      phone,
       avatarUrl,
       address: typeof body.address === 'string' ? body.address.trim().slice(0, 200) : '',
       dominantFoot,
-      preferredPosition,
+      preferredPosition: preferredPosition || sportCfg.defaultPosition,
+      playStyle,
       health: {
         emergencyContact:
           typeof rawHealth.emergencyContact === 'string'
@@ -1237,18 +1505,18 @@ export function createApp() {
       },
       selfSkills,
       adminSkills,
-      finalRating: computeFinalRating(adminSkills),
-      adminReviewed: true,
-      createdAt: new Date().toISOString(),
-      pinHash: hash,
-      pinSalt: salt,
-    };
+    });
 
     db.users.push(newUser);
     group.members.push({
       playerId: newUser.id,
-      role,
+      role: requestedRole,
+      approvalStatus: 'approved',
       active: body.active === undefined ? true : Boolean(body.active),
+      dominantFoot,
+      preferredPosition,
+      playStyle,
+      selfSkills,
       adminSkills,
       finalRating: computeFinalRating(adminSkills),
       adminReviewed: true,
@@ -1258,20 +1526,84 @@ export function createApp() {
     res.status(201).json(buildGroupWorkspace(db, group));
   });
 
-  // Update member in this pelada (elect/remove admin, edit skills, edit profile/health)
-  app.put('/api/groups/:groupId/members/:playerId', requireAuth, (req: AuthenticatedRequest, res) => {
+  // Approve pending player registration (Owner or Admin + actionPassword)
+  app.post('/api/groups/:groupId/members/:playerId/approve', (req, res) => {
     const db = getDb();
-    const ctx = getGroupContext(db, String(req.params.groupId), req.session!.sub, res);
+    const ctx = getGroupActorContext(db, String(req.params.groupId), getActorId(req), res, {
+      requireAdmin: true,
+    });
+    if (!ctx) return;
+
+    const { group } = ctx;
+    if (!verifyGroupActionPassword(group, req, res)) return;
+
+    const targetId = String(req.params.playerId);
+    const member = group.members.find((m) => m.playerId === targetId);
+    if (!member) {
+      res.status(404).json({ error: 'Solicitação de cadastro não encontrada.' });
+      return;
+    }
+
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+      string,
+      unknown
+    >;
+    if (body.adminSkills) {
+      member.adminSkills = normalizeSkills(body.adminSkills, member.adminSkills);
+      member.finalRating = computeFinalRating(member.adminSkills);
+    }
+    member.approvalStatus = 'approved';
+    member.active = true;
+    member.adminReviewed = true;
+
+    saveDb(db);
+    res.json(buildGroupWorkspace(db, group));
+  });
+
+  // Reject pending player registration (Owner or Admin)
+  app.post('/api/groups/:groupId/members/:playerId/reject', (req, res) => {
+    const db = getDb();
+    const ctx = getGroupActorContext(db, String(req.params.groupId), getActorId(req), res, {
+      requireAdmin: true,
+    });
+    if (!ctx) return;
+
+    const { group } = ctx;
+    const targetId = String(req.params.playerId);
+    const member = group.members.find((m) => m.playerId === targetId);
+    if (!member) {
+      res.status(404).json({ error: 'Solicitação de cadastro não encontrada.' });
+      return;
+    }
+    if (member.role === 'owner' || group.ownerId === targetId) {
+      res.status(400).json({ error: 'Não é possível recusar o dono da pelada.' });
+      return;
+    }
+
+    member.approvalStatus = 'rejected';
+    member.active = false;
+    saveDb(db);
+    res.json(buildGroupWorkspace(db, group));
+  });
+
+  // Update member characteristics (self OR Owner/Admin), review rating (Owner/Admin), elect Admin (Owner only)
+  app.put('/api/groups/:groupId/members/:playerId', (req, res) => {
+    const db = getDb();
+    const actorId = getActorId(req);
+    const ctx = getGroupActorContext(db, String(req.params.groupId), actorId, res, {
+      allowPendingSelf: true,
+    });
     if (!ctx) return;
 
     const targetId = String(req.params.playerId);
     const { group, membership: requesterMembership } = ctx;
-    const isAdmin = requesterMembership.role === 'admin';
-    const isSelf = req.session!.sub === targetId;
+    const isAdmin = isAdminRole(requesterMembership.role);
+    const isOwner = isOwnerMember(group, requesterMembership);
+    const isSelf = actorId === targetId;
 
     if (!isAdmin && !isSelf) {
       res.status(403).json({
-        error: 'Você só pode editar a sua própria ficha de peladeiro.',
+        error: 'Você só pode editar as suas próprias características.',
       });
       return;
     }
@@ -1286,58 +1618,67 @@ export function createApp() {
     const currentMember = group.members[memberIdx];
     const currentUser = db.users[userIdx];
     const body = req.body as Record<string, unknown>;
+    const sportType: SportType = isValidSportType(group.sportType)
+      ? group.sportType
+      : 'futsal';
 
     if (body.avatarUrl !== undefined && !isSafeImageUrl(body.avatarUrl)) {
       res.status(400).json({ error: 'Formato de imagem inválido ou muito grande.' });
       return;
     }
 
-    // Only allow PIN updates by the account owner themselves (or if user only belongs to this group and admin updates)
-    const groupsWithUser = db.groups.filter((g) =>
-      g.members.some((m) => m.playerId === targetId),
-    );
-    let nextPinHash = currentUser.pinHash;
-    let nextPinSalt = currentUser.pinSalt;
-    if (typeof body.pin === 'string' && body.pin.trim() !== '') {
-      if (!isSelf && groupsWithUser.length > 1) {
-        res.status(403).json({
-          error: 'Como este atleta participa de outras peladas, apenas ele mesmo pode alterar a própria senha.',
+    // Validate phone change uniqueness
+    let nextPhone = normalizePhone(currentUser.phone);
+    if (typeof body.phone === 'string' && body.phone.trim()) {
+      const normalized = normalizePhone(body.phone);
+      if (!isValidPhone(normalized)) {
+        res.status(400).json({ error: 'Informe um número de telefone válido com DDD.' });
+        return;
+      }
+      const conflict = db.users.find(
+        (u) => u.id !== targetId && normalizePhone(u.phone) === normalized && u.active,
+      );
+      if (conflict) {
+        res.status(409).json({
+          error: 'Este número de telefone já está cadastrado para outro peladeiro.',
         });
         return;
       }
-      const trimmedPin = body.pin.trim();
-      if (!/^\d{6}$/.test(trimmedPin)) {
-        res.status(400).json({ error: 'A senha deve ter exatamente 6 dígitos numéricos.' });
-        return;
-      }
-      const hashed = hashPin(trimmedPin);
-      nextPinHash = hashed.hash;
-      nextPinSalt = hashed.salt;
+      nextPhone = normalized;
     }
 
-    // Group-scoped role & active status (only admins of THIS pelada)
     let nextRole = currentMember.role;
     let nextActive = currentMember.active;
-    if (isAdmin) {
-      if (body.role === 'admin' || body.role === 'player') {
-        nextRole = body.role;
-      }
-      if (typeof body.active === 'boolean') {
-        nextActive = body.active;
-      }
-      const activeAdminsAfter = group.members.filter((m) => {
-        const u = db.users.find((usr) => usr.id === m.playerId);
-        if (!u || !u.active) return false;
-        return m.playerId === targetId
-          ? nextRole === 'admin' && nextActive
-          : m.role === 'admin' && m.active;
-      });
-      if (activeAdminsAfter.length === 0) {
+
+    if (body.role === 'admin' || body.role === 'player') {
+      if (currentMember.role === 'owner' || group.ownerId === targetId) {
         res.status(400).json({
-          error: 'Esta pelada precisa manter pelo menos um administrador ativo.',
+          error: 'O dono da pelada não pode perder o status de proprietário.',
         });
         return;
+      } else if (body.role !== currentMember.role) {
+        if (!isOwner) {
+          res.status(403).json({
+            error: 'Apenas o dono da pelada pode eleger ou remover administradores.',
+          });
+          return;
+        }
+        if (currentMember.approvalStatus !== 'approved') {
+          res.status(400).json({
+            error: 'Aprove a inscrição do peladeiro antes de elegê-lo administrador.',
+          });
+          return;
+        }
+        nextRole = body.role;
       }
+    }
+
+    if (isAdmin && typeof body.active === 'boolean') {
+      if ((currentMember.role === 'owner' || group.ownerId === targetId) && !body.active) {
+        res.status(400).json({ error: 'O dono da pelada não pode ser desativado.' });
+        return;
+      }
+      nextActive = body.active;
     }
 
     const rawHealth = (body.health && typeof body.health === 'object'
@@ -1345,8 +1686,8 @@ export function createApp() {
       : {}) as Record<string, unknown>;
 
     const nextSelfSkills = body.selfSkills
-      ? normalizeSkills(body.selfSkills, currentUser.selfSkills)
-      : currentUser.selfSkills;
+      ? normalizeSkills(body.selfSkills, currentMember.selfSkills)
+      : currentMember.selfSkills;
 
     const nextAdminSkills =
       isAdmin && body.adminSkills
@@ -1356,12 +1697,26 @@ export function createApp() {
     const nextAdminReviewed =
       isAdmin && body.adminSkills ? true : currentMember.adminReviewed;
 
+    const nextFoot: DominantFoot = VALID_FEET.includes(body.dominantFoot as DominantFoot)
+      ? (body.dominantFoot as DominantFoot)
+      : currentMember.dominantFoot;
+    const nextPosition =
+      body.preferredPosition !== undefined
+        ? normalizePositionForSport(body.preferredPosition, sportType)
+        : currentMember.preferredPosition;
+    const nextPlayStyle =
+      body.playStyle !== undefined
+        ? normalizePlayStyleForSport(body.playStyle, sportType)
+        : currentMember.playStyle;
+
+    // Personal & health identity stays shared on user
     db.users[userIdx] = {
       ...currentUser,
       name:
         typeof body.name === 'string' && body.name.trim().length >= 2
           ? body.name.trim().slice(0, 80)
           : currentUser.name,
+      phone: nextPhone,
       avatarUrl:
         typeof body.avatarUrl === 'string'
           ? body.avatarUrl.trim()
@@ -1370,12 +1725,6 @@ export function createApp() {
         typeof body.address === 'string'
           ? body.address.trim().slice(0, 200)
           : currentUser.address,
-      dominantFoot: VALID_FEET.includes(body.dominantFoot as DominantFoot)
-        ? (body.dominantFoot as DominantFoot)
-        : currentUser.dominantFoot,
-      preferredPosition: VALID_POSITIONS.includes(body.preferredPosition as FutsalPosition)
-        ? (body.preferredPosition as FutsalPosition)
-        : currentUser.preferredPosition,
       health: {
         emergencyContact:
           typeof rawHealth.emergencyContact === 'string'
@@ -1397,15 +1746,17 @@ export function createApp() {
             ? rawHealth.continuousMedication.trim().slice(0, 250)
             : currentUser.health.continuousMedication,
       },
-      selfSkills: nextSelfSkills,
-      pinHash: nextPinHash,
-      pinSalt: nextPinSalt,
     };
 
+    // Per-pelada characteristics & ratings are isolated to this group!
     group.members[memberIdx] = {
       ...currentMember,
       role: nextRole,
       active: nextActive,
+      dominantFoot: nextFoot,
+      preferredPosition: nextPosition,
+      playStyle: nextPlayStyle,
+      selfSkills: nextSelfSkills,
       adminSkills: nextAdminSkills,
       finalRating: computeFinalRating(nextAdminSkills),
       adminReviewed: nextAdminReviewed,
@@ -1415,31 +1766,29 @@ export function createApp() {
     res.json(buildGroupWorkspace(db, group));
   });
 
-  // Remove a player from this pelada (group admin only)
-  app.delete('/api/groups/:groupId/members/:playerId', requireAuth, (req: AuthenticatedRequest, res) => {
+  // Remove a player from this pelada (Owner or Admin)
+  app.delete('/api/groups/:groupId/members/:playerId', (req, res) => {
     const db = getDb();
-    const ctx = getGroupContext(db, String(req.params.groupId), req.session!.sub, res, true);
+    const actorId = getActorId(req);
+    const ctx = getGroupActorContext(db, String(req.params.groupId), actorId, res, {
+      requireAdmin: true,
+    });
     if (!ctx) return;
 
     const targetId = String(req.params.playerId);
     const { group } = ctx;
-    if (req.session!.sub === targetId) {
+    if (actorId === targetId) {
       res.status(400).json({ error: 'Você não pode remover a si mesmo desta pelada.' });
       return;
     }
 
-    if (!group.members.some((m) => m.playerId === targetId)) {
+    const targetMember = group.members.find((m) => m.playerId === targetId);
+    if (!targetMember) {
       res.status(404).json({ error: 'Peladeiro não encontrado nesta pelada.' });
       return;
     }
-
-    const remainingAdmins = group.members.filter(
-      (m) => m.playerId !== targetId && m.role === 'admin' && m.active,
-    );
-    if (remainingAdmins.length === 0) {
-      res.status(400).json({
-        error: 'Não é possível remover o único administrador ativo desta pelada.',
-      });
+    if (targetMember.role === 'owner' || group.ownerId === targetId) {
+      res.status(400).json({ error: 'Não é possível remover o dono da pelada.' });
       return;
     }
 
@@ -1457,13 +1806,18 @@ export function createApp() {
   });
 
   // ==========================================
-  // SCOPED FINANCE PER PELADA
+  // SCOPED FINANCE PER PELADA (PASSWORD PROTECTED)
   // ==========================================
 
-  app.post('/api/groups/:groupId/finance', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/groups/:groupId/finance', (req, res) => {
     const db = getDb();
-    const ctx = getGroupContext(db, String(req.params.groupId), req.session!.sub, res, true);
+    const actorId = getActorId(req);
+    const ctx = getGroupActorContext(db, String(req.params.groupId), actorId, res, {
+      requireAdmin: true,
+    });
     if (!ctx) return;
+
+    if (!verifyGroupActionPassword(ctx.group, req, res)) return;
 
     const body = req.body as Record<string, unknown>;
     const type: FinanceType = body.type === 'expense' ? 'expense' : 'income';
@@ -1502,7 +1856,7 @@ export function createApp() {
       category,
       amount: Math.round(amount * 100) / 100,
       receiptUrl: receiptUrl || undefined,
-      createdBy: req.session!.sub,
+      createdBy: actorId,
       createdAt: new Date().toISOString(),
     };
 
@@ -1511,10 +1865,66 @@ export function createApp() {
     res.status(201).json({ entry });
   });
 
-  app.delete('/api/groups/:groupId/finance/:entryId', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.put('/api/groups/:groupId/finance/:entryId', (req, res) => {
     const db = getDb();
-    const ctx = getGroupContext(db, String(req.params.groupId), req.session!.sub, res, true);
+    const ctx = getGroupActorContext(db, String(req.params.groupId), getActorId(req), res, {
+      requireAdmin: true,
+    });
     if (!ctx) return;
+
+    if (!verifyGroupActionPassword(ctx.group, req, res)) return;
+
+    const entryId = String(req.params.entryId);
+    const entry = db.finance.find(
+      (f) => f.id === entryId && f.groupId === ctx.group.id,
+    );
+    if (!entry) {
+      res.status(404).json({ error: 'Lançamento financeiro não encontrado nesta pelada.' });
+      return;
+    }
+
+    const body = req.body as Record<string, unknown>;
+    if (body.type === 'income' || body.type === 'expense') {
+      entry.type = body.type;
+    }
+    if (typeof body.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.date)) {
+      entry.date = body.date;
+    }
+    if (typeof body.description === 'string' && body.description.trim().length > 0) {
+      entry.description = body.description.trim().slice(0, 160);
+    }
+    if (VALID_CATEGORIES.includes(body.category as FinanceCategory)) {
+      entry.category = body.category as FinanceCategory;
+    }
+    if (body.amount !== undefined) {
+      const amount = Number(body.amount);
+      if (!Number.isFinite(amount) || amount <= 0 || amount > 1_000_000) {
+        res.status(400).json({ error: 'Informe um valor positivo válido.' });
+        return;
+      }
+      entry.amount = Math.round(amount * 100) / 100;
+    }
+    if (body.receiptUrl !== undefined) {
+      const receiptUrl = typeof body.receiptUrl === 'string' ? body.receiptUrl.trim() : '';
+      if (!isSafeImageUrl(receiptUrl)) {
+        res.status(400).json({ error: 'Comprovante inválido ou acima do tamanho permitido.' });
+        return;
+      }
+      entry.receiptUrl = receiptUrl || undefined;
+    }
+
+    saveDb(db);
+    res.json({ entry });
+  });
+
+  app.delete('/api/groups/:groupId/finance/:entryId', (req, res) => {
+    const db = getDb();
+    const ctx = getGroupActorContext(db, String(req.params.groupId), getActorId(req), res, {
+      requireAdmin: true,
+    });
+    if (!ctx) return;
+
+    if (!verifyGroupActionPassword(ctx.group, req, res)) return;
 
     const entryId = String(req.params.entryId);
     const exists = db.finance.some(
@@ -1535,12 +1945,15 @@ export function createApp() {
   // SCOPED MATCH SESSIONS, TEAMS, LIVE & VOTING
   // ==========================================
 
-  app.post('/api/groups/:groupId/peladas', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/groups/:groupId/peladas', (req, res) => {
     const db = getDb();
-    const ctx = getGroupContext(db, String(req.params.groupId), req.session!.sub, res, true);
+    const ctx = getGroupActorContext(db, String(req.params.groupId), getActorId(req), res, {
+      requireAdmin: true,
+    });
     if (!ctx) return;
 
     const { group } = ctx;
+    const sportCfg = getSportConfig(group.sportType);
     const body = req.body as Record<string, unknown>;
     const title = typeof body.title === 'string' && body.title.trim()
       ? body.title.trim().slice(0, 100)
@@ -1561,10 +1974,12 @@ export function createApp() {
     const teamCount = Math.max(2, Math.min(6, Number(body.teamCount) || group.teamCount));
     const playersPerTeam = Math.max(
       3,
-      Math.min(10, Number(body.playersPerTeam) || group.playersPerTeam || 5),
+      Math.min(11, Number(body.playersPerTeam) || group.playersPerTeam || sportCfg.defaultPlayersPerTeam),
     );
 
-    const groupMembers = getGroupMemberProfiles(db, group).filter((m) => m.active);
+    const groupMembers = getGroupMemberProfiles(db, group).filter(
+      (m) => m.active && m.approvalStatus === 'approved',
+    );
     const activeIds = new Set(groupMembers.map((m) => m.id));
     const presentPlayerIds = Array.isArray(body.presentPlayerIds)
       ? body.presentPlayerIds.filter((id): id is string => typeof id === 'string' && activeIds.has(id))
@@ -1605,9 +2020,11 @@ export function createApp() {
     res.status(201).json({ pelada: newPelada });
   });
 
-  app.delete('/api/groups/:groupId/peladas/:peladaId', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.delete('/api/groups/:groupId/peladas/:peladaId', (req, res) => {
     const db = getDb();
-    const ctx = getGroupContext(db, String(req.params.groupId), req.session!.sub, res, true);
+    const ctx = getGroupActorContext(db, String(req.params.groupId), getActorId(req), res, {
+      requireAdmin: true,
+    });
     if (!ctx) return;
 
     const peladaId = String(req.params.peladaId);
@@ -1622,9 +2039,12 @@ export function createApp() {
     res.json({ deletedId: peladaId });
   });
 
-  app.post('/api/groups/:groupId/peladas/:peladaId/cancel', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/groups/:groupId/peladas/:peladaId/cancel', (req, res) => {
     const db = getDb();
-    const ctx = getGroupContext(db, String(req.params.groupId), req.session!.sub, res, true);
+    const actorId = getActorId(req);
+    const ctx = getGroupActorContext(db, String(req.params.groupId), actorId, res, {
+      requireAdmin: true,
+    });
     if (!ctx) return;
 
     const pelada = db.peladas.find(
@@ -1649,15 +2069,17 @@ export function createApp() {
     pelada.live.lastStartedAt = undefined;
     pelada.cancellationReason = reason;
     pelada.cancelledAt = new Date().toISOString();
-    pelada.cancelledBy = req.session!.sub;
+    pelada.cancelledBy = actorId;
 
     saveDb(db);
     res.json({ pelada });
   });
 
-  app.post('/api/groups/:groupId/peladas/:peladaId/reactivate', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/groups/:groupId/peladas/:peladaId/reactivate', (req, res) => {
     const db = getDb();
-    const ctx = getGroupContext(db, String(req.params.groupId), req.session!.sub, res, true);
+    const ctx = getGroupActorContext(db, String(req.params.groupId), getActorId(req), res, {
+      requireAdmin: true,
+    });
     if (!ctx) return;
 
     const pelada = db.peladas.find(
@@ -1681,22 +2103,26 @@ export function createApp() {
     res.json({ pelada });
   });
 
-  app.post('/api/groups/:groupId/peladas/:peladaId/attendance', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/groups/:groupId/peladas/:peladaId/attendance', (req, res) => {
     const db = getDb();
-    const ctx = getGroupContext(db, String(req.params.groupId), req.session!.sub, res);
+    const actorId = getActorId(req);
+    const ctx = getGroupActorContext(db, String(req.params.groupId), actorId, res);
     if (!ctx) return;
 
-    const isAdmin = ctx.membership.role === 'admin';
+    const isAdmin = isAdminRole(ctx.membership.role);
     const targetPlayerId =
       isAdmin && typeof req.body?.playerId === 'string'
         ? req.body.playerId
-        : req.session!.sub;
+        : actorId;
 
     const memberExists = ctx.group.members.some(
-      (m) => m.playerId === targetPlayerId && m.active,
+      (m) =>
+        m.playerId === targetPlayerId &&
+        m.active &&
+        m.approvalStatus === 'approved',
     );
     if (!memberExists) {
-      res.status(400).json({ error: 'Atleta não pertence a esta pelada.' });
+      res.status(400).json({ error: 'Atleta não está aprovado nesta pelada.' });
       return;
     }
 
@@ -1738,9 +2164,11 @@ export function createApp() {
     res.json({ pelada });
   });
 
-  app.post('/api/groups/:groupId/peladas/:peladaId/draw-teams', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/groups/:groupId/peladas/:peladaId/draw-teams', (req, res) => {
     const db = getDb();
-    const ctx = getGroupContext(db, String(req.params.groupId), req.session!.sub, res, true);
+    const ctx = getGroupActorContext(db, String(req.params.groupId), getActorId(req), res, {
+      requireAdmin: true,
+    });
     if (!ctx) return;
 
     const pelada = db.peladas.find(
@@ -1759,14 +2187,17 @@ export function createApp() {
       ? Math.max(2, Math.min(6, Number(req.body.teamCount) || pelada.teamCount))
       : pelada.teamCount;
     const playersPerTeam = req.body?.playersPerTeam !== undefined
-      ? Math.max(3, Math.min(10, Number(req.body.playersPerTeam) || pelada.playersPerTeam || 5))
+      ? Math.max(3, Math.min(11, Number(req.body.playersPerTeam) || pelada.playersPerTeam || 5))
       : (pelada.playersPerTeam || 5);
 
     pelada.teamCount = teamCount;
     pelada.playersPerTeam = playersPerTeam;
 
     const groupMembers = getGroupMemberProfiles(db, ctx.group).filter(
-      (m) => m.active && pelada.presentPlayerIds.includes(m.id),
+      (m) =>
+        m.active &&
+        m.approvalStatus === 'approved' &&
+        pelada.presentPlayerIds.includes(m.id),
     );
     const drawResult = drawBalancedTeams(groupMembers, teamCount, playersPerTeam);
     pelada.teams = drawResult.teams;
@@ -1778,9 +2209,11 @@ export function createApp() {
     res.json({ pelada });
   });
 
-  app.put('/api/groups/:groupId/peladas/:peladaId/teams', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.put('/api/groups/:groupId/peladas/:peladaId/teams', (req, res) => {
     const db = getDb();
-    const ctx = getGroupContext(db, String(req.params.groupId), req.session!.sub, res, true);
+    const ctx = getGroupActorContext(db, String(req.params.groupId), getActorId(req), res, {
+      requireAdmin: true,
+    });
     if (!ctx) return;
 
     const pelada = db.peladas.find(
@@ -1831,9 +2264,11 @@ export function createApp() {
   });
 
   // Live Match Controls
-  app.post('/api/groups/:groupId/peladas/:peladaId/live/control', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/groups/:groupId/peladas/:peladaId/live/control', (req, res) => {
     const db = getDb();
-    const ctx = getGroupContext(db, String(req.params.groupId), req.session!.sub, res, true);
+    const ctx = getGroupActorContext(db, String(req.params.groupId), getActorId(req), res, {
+      requireAdmin: true,
+    });
     if (!ctx) return;
 
     const pelada = db.peladas.find(
@@ -1908,12 +2343,19 @@ export function createApp() {
     }
 
     saveDb(db);
-    res.json({ pelada });
+    const members = getGroupMemberProfiles(db, ctx.group).filter(
+      (m) => m.approvalStatus === 'approved',
+    );
+    const groupPeladas = db.peladas.filter((p) => p.groupId === ctx.group.id);
+    const stats = computeStats(groupPeladas, members);
+    res.json({ pelada, stats });
   });
 
-  app.post('/api/groups/:groupId/peladas/:peladaId/live/event', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/groups/:groupId/peladas/:peladaId/live/event', (req, res) => {
     const db = getDb();
-    const ctx = getGroupContext(db, String(req.params.groupId), req.session!.sub, res, true);
+    const ctx = getGroupActorContext(db, String(req.params.groupId), getActorId(req), res, {
+      requireAdmin: true,
+    });
     if (!ctx) return;
 
     const pelada = db.peladas.find(
@@ -1982,12 +2424,19 @@ export function createApp() {
     }
 
     saveDb(db);
-    res.status(201).json({ pelada, event });
+    const members = getGroupMemberProfiles(db, ctx.group).filter(
+      (m) => m.approvalStatus === 'approved',
+    );
+    const groupPeladas = db.peladas.filter((p) => p.groupId === ctx.group.id);
+    const stats = computeStats(groupPeladas, members);
+    res.status(201).json({ pelada, event, stats });
   });
 
-  app.delete('/api/groups/:groupId/peladas/:peladaId/live/event/:eventId', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.delete('/api/groups/:groupId/peladas/:peladaId/live/event/:eventId', (req, res) => {
     const db = getDb();
-    const ctx = getGroupContext(db, String(req.params.groupId), req.session!.sub, res, true);
+    const ctx = getGroupActorContext(db, String(req.params.groupId), getActorId(req), res, {
+      requireAdmin: true,
+    });
     if (!ctx) return;
 
     const pelada = db.peladas.find(
@@ -2015,16 +2464,21 @@ export function createApp() {
 
     pelada.live.events = pelada.live.events.filter((e) => e.id !== eventId);
     saveDb(db);
-    res.json({ pelada });
+    const members = getGroupMemberProfiles(db, ctx.group).filter(
+      (m) => m.approvalStatus === 'approved',
+    );
+    const groupPeladas = db.peladas.filter((p) => p.groupId === ctx.group.id);
+    const stats = computeStats(groupPeladas, members);
+    res.json({ pelada, stats });
   });
 
   // Post-Match Voting
-  app.post('/api/groups/:groupId/peladas/:peladaId/vote', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/groups/:groupId/peladas/:peladaId/vote', (req, res) => {
     const db = getDb();
-    const ctx = getGroupContext(db, String(req.params.groupId), req.session!.sub, res);
+    const voterId = getActorId(req);
+    const ctx = getGroupActorContext(db, String(req.params.groupId), voterId, res);
     if (!ctx) return;
 
-    const voterId = req.session!.sub;
     const targetPlayerId = String(req.body?.targetPlayerId || '');
 
     const pelada = db.peladas.find(
@@ -2079,7 +2533,7 @@ export function createApp() {
     saveDb(db);
     const members = getGroupMemberProfiles(db, ctx.group);
     const groupPeladas = db.peladas.filter((p) => p.groupId === ctx.group.id);
-    const stats = computeStats(groupPeladas, members);
+    const stats = computeStats(groupPeladas, members.filter((m) => m.approvalStatus === 'approved'));
     res.json({ pelada, stats });
   });
 

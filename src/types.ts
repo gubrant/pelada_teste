@@ -1,15 +1,14 @@
-export type UserRole = 'admin' | 'player';
+import type { SportType } from './utils/sportConfig';
 
-export type AccountApprovalStatus = 'approved' | 'pending' | 'rejected';
+export type { SportType };
+
+export type UserRole = 'owner' | 'admin' | 'player';
+
+export type ApprovalStatus = 'approved' | 'pending' | 'rejected';
 
 export type DominantFoot = 'Destro' | 'Canhoto' | 'Ambidestro';
 
-export type FutsalPosition =
-  | 'Goleiro'
-  | 'Fixo'
-  | 'Ala Esquerdo'
-  | 'Ala Direito'
-  | 'Pivô';
+export type FutsalPosition = string;
 
 export type BloodType =
   | 'A+'
@@ -40,61 +39,54 @@ export interface HealthInfo {
 
 export interface PlayerProfile {
   id: string;
-  username: string;
   name: string;
+  phone: string;
   role: UserRole;
+  approvalStatus: ApprovalStatus;
   active: boolean;
-  approvalStatus?: AccountApprovalStatus;
-  requestedGroupIds?: string[];
-  requestedNotes?: string;
   avatarUrl: string;
   address: string;
   dominantFoot: DominantFoot;
-  preferredPosition: FutsalPosition;
+  preferredPosition: string;
+  playStyle: string;
   health: HealthInfo;
   selfSkills: SkillRatings;
   adminSkills: SkillRatings;
   finalRating: number;
   adminReviewed: boolean;
-  createdAt: string;
-}
-
-export interface PublicGroupOption {
-  id: string;
-  name: string;
-  dayOfWeek: number;
-  time: string;
-  location: string;
-}
-
-export interface PendingUserSummary {
-  id: string;
-  username: string;
-  name: string;
-  preferredPosition: FutsalPosition;
-  dominantFoot: DominantFoot;
-  requestedGroupIds: string[];
-  requestedGroupNames: string[];
-  requestedNotes: string;
+  profileCompleted?: boolean;
+  isGuestInvite?: boolean;
+  invitedById?: string;
+  invitedByName?: string;
+  inviteNote?: string;
   createdAt: string;
 }
 
 export interface AvailableUserOption {
   id: string;
-  username: string;
   name: string;
+  phone: string;
   avatarUrl: string;
-  preferredPosition: FutsalPosition;
+  preferredPosition: string;
   dominantFoot: DominantFoot;
 }
 
 export interface GroupMember {
   playerId: string;
   role: UserRole;
+  approvalStatus: ApprovalStatus;
   active: boolean;
+  dominantFoot: DominantFoot;
+  preferredPosition: string;
+  playStyle: string;
+  selfSkills: SkillRatings;
   adminSkills: SkillRatings;
   finalRating: number;
   adminReviewed: boolean;
+  isGuestInvite?: boolean;
+  invitedById?: string;
+  invitedByName?: string;
+  inviteNote?: string;
   joinedAt: string;
 }
 
@@ -102,12 +94,15 @@ export interface PeladaGroup {
   id: string;
   name: string;
   description: string;
+  sportType: SportType;
   dayOfWeek: number; // 0 = Domingo ... 6 = Sábado
   time: string;
   location: string;
   teamCount: number;
   playersPerTeam: number;
   autoSchedule: boolean;
+  ownerId: string;
+  hasActionPassword: boolean;
   createdBy: string;
   createdAt: string;
   members: GroupMember[];
@@ -117,17 +112,22 @@ export interface GroupSummary {
   id: string;
   name: string;
   description: string;
+  sportType: SportType;
   dayOfWeek: number;
   time: string;
   location: string;
   teamCount: number;
   playersPerTeam: number;
   autoSchedule: boolean;
+  ownerId: string;
+  hasActionPassword: boolean;
   memberCount: number;
+  pendingCount: number;
   adminCount: number;
   creatorName: string;
   isMember: boolean;
   myRole: UserRole | null;
+  myApprovalStatus: ApprovalStatus | null;
   nextMatchDate?: string;
   nextMatchTime?: string;
   nextMatchStatus?: PeladaStatus;

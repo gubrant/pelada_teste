@@ -11,17 +11,30 @@ import type {
   TeamColor,
   TeamRoster,
 } from '../src/types.ts';
-import { hashPin } from './auth.ts';
+import { normalizePhone } from '../src/utils/phone.ts';
+import { getSportConfig, isValidSportType, type SportType } from '../src/utils/sportConfig.ts';
+import { hashActionPassword } from './security.ts';
 
 export interface StoredUser extends PlayerProfile {
-  pinHash: string;
-  pinSalt: string;
+  passwordHash?: string;
+  passwordSalt?: string;
+  username?: string;
+  pinHash?: string;
+  pinSalt?: string;
+  approvalStatus_legacy?: string;
+  requestedGroupIds?: string[];
+  requestedNotes?: string;
+}
+
+export interface StoredGroup extends Omit<PeladaGroup, 'hasActionPassword'> {
+  actionPasswordHash?: string;
+  actionPasswordSalt?: string;
 }
 
 export interface AppDatabase {
   schemaVersion: number;
   users: StoredUser[];
-  groups: PeladaGroup[];
+  groups: StoredGroup[];
   finance: FinanceEntry[];
   peladas: PeladaSession[];
 }
@@ -37,14 +50,49 @@ export function computeFinalRating(skills: SkillRatings): number {
 }
 
 export function sanitizeUser(user: StoredUser): PlayerProfile {
-  const { pinHash: _hash, pinSalt: _salt, ...safe } = user;
-  return safe;
+  const {
+    passwordHash: _pwdHash,
+    passwordSalt: _pwdSalt,
+    pinHash: _hash,
+    pinSalt: _salt,
+    username: _username,
+    approvalStatus_legacy: _approvalLegacy,
+    requestedGroupIds: _requestedGroupIds,
+    requestedNotes: _requestedNotes,
+    ...safe
+  } = user;
+  const normalizedPhone = normalizePhone(safe.phone || '');
+  return {
+    ...safe,
+    phone: normalizedPhone,
+    playStyle: safe.playStyle || 'Ala veloz / 1x1',
+    approvalStatus: safe.approvalStatus || 'approved',
+    profileCompleted:
+      typeof safe.profileCompleted === 'boolean'
+        ? safe.profileCompleted
+        : Boolean(safe.name && normalizedPhone.length >= 10),
+  };
+}
+
+export function sanitizeGroup(group: StoredGroup): PeladaGroup {
+  const {
+    actionPasswordHash,
+    actionPasswordSalt,
+    ...rest
+  } = group;
+  return {
+    ...rest,
+    sportType: isValidSportType(rest.sportType) ? rest.sportType : 'futsal',
+    ownerId: rest.ownerId || rest.createdBy,
+    hasActionPassword: Boolean(actionPasswordHash && actionPasswordSalt),
+  };
 }
 
 export function getGroupMemberProfiles(
   db: AppDatabase,
-  group: PeladaGroup,
+  group: StoredGroup | PeladaGroup,
 ): PlayerProfile[] {
+  const sportCfg = getSportConfig(group.sportType);
   const userMap = new Map(db.users.map((u) => [u.id, u]));
   const result: PlayerProfile[] = [];
   for (const member of group.members) {
@@ -53,11 +101,21 @@ export function getGroupMemberProfiles(
     const base = sanitizeUser(user);
     result.push({
       ...base,
-      role: member.role,
+      role: member.role || (group.ownerId === user.id ? 'owner' : 'player'),
+      approvalStatus: member.approvalStatus || 'approved',
       active: user.active && member.active,
+      dominantFoot: member.dominantFoot || base.dominantFoot || 'Destro',
+      preferredPosition:
+        member.preferredPosition || base.preferredPosition || sportCfg.defaultPosition,
+      playStyle: member.playStyle || base.playStyle || sportCfg.defaultPlayStyle,
+      selfSkills: member.selfSkills || base.selfSkills,
       adminSkills: member.adminSkills,
       finalRating: member.finalRating,
       adminReviewed: member.adminReviewed,
+      isGuestInvite: member.isGuestInvite,
+      invitedById: member.invitedById,
+      invitedByName: member.invitedByName,
+      inviteNote: member.inviteNote,
     });
   }
   return result;
@@ -75,7 +133,7 @@ export function drawBalancedTeams(
   playersPerTeam = 5,
 ): DrawResult {
   const requestedTeams = Math.max(2, Math.min(6, Math.floor(teamCount) || 2));
-  const perTeam = Math.max(3, Math.min(10, Math.floor(playersPerTeam) || 5));
+  const perTeam = Math.max(3, Math.min(11, Math.floor(playersPerTeam) || 5));
 
   let effectiveTeamCount = requestedTeams;
   if (players.length >= 4 && players.length < requestedTeams * 2) {
@@ -170,12 +228,6 @@ function resolveDataFile(): string {
   }
 }
 
-function getInitialPin(): string {
-  const envPin = process.env.INITIAL_ADMIN_PIN?.trim();
-  if (envPin && /^\d{6}$/.test(envPin)) return envPin;
-  return '123456';
-}
-
 function formatDateOffset(daysOffset: number): string {
   const d = new Date();
   d.setDate(d.getDate() + daysOffset);
@@ -192,47 +244,67 @@ function formatMonthOffset(monthsOffset: number, day: number): string {
 function createSeedUser(
   partial: Omit<
     PlayerProfile,
-    'finalRating' | 'createdAt' | 'active' | 'adminReviewed'
-  > & { active?: boolean; adminReviewed?: boolean; pin: string },
+    'finalRating' | 'createdAt' | 'active' | 'adminReviewed' | 'approvalStatus' | 'playStyle'
+  > & {
+    username?: string;
+    initialPassword?: string;
+    active?: boolean;
+    adminReviewed?: boolean;
+    approvalStatus?: 'approved' | 'pending';
+    playStyle?: string;
+  },
 ): StoredUser {
-  const { pin, ...rest } = partial;
-  const { hash, salt } = hashPin(pin);
+  const { initialPassword, ...rest } = partial;
+  const creds = initialPassword ? hashActionPassword(initialPassword) : null;
   return {
     ...rest,
-    active: partial.active ?? true,
-    adminReviewed: partial.adminReviewed ?? true,
-    finalRating: computeFinalRating(partial.adminSkills),
+    phone: normalizePhone(rest.phone),
+    playStyle: rest.playStyle || 'Ala veloz / 1x1',
+    approvalStatus: rest.approvalStatus || 'approved',
+    active: rest.active ?? true,
+    adminReviewed: rest.adminReviewed ?? true,
+    finalRating: computeFinalRating(rest.adminSkills),
+    profileCompleted: true,
+    ...(creds ? { passwordHash: creds.hash, passwordSalt: creds.salt } : {}),
     createdAt: new Date().toISOString(),
-    pinHash: hash,
-    pinSalt: salt,
   };
 }
 
-function toGroupMember(user: StoredUser, roleOverride?: 'admin' | 'player'): GroupMember {
+function toGroupMember(
+  user: StoredUser,
+  overrides: Partial<GroupMember> = {},
+): GroupMember {
+  const adminSkills = overrides.adminSkills || { ...user.adminSkills };
   return {
     playerId: user.id,
-    role: roleOverride || user.role,
-    active: user.active,
-    adminSkills: { ...user.adminSkills },
-    finalRating: user.finalRating,
-    adminReviewed: user.adminReviewed,
-    joinedAt: user.createdAt,
+    role: overrides.role || user.role,
+    approvalStatus: overrides.approvalStatus || 'approved',
+    active: overrides.active ?? user.active,
+    dominantFoot: overrides.dominantFoot || user.dominantFoot,
+    preferredPosition: overrides.preferredPosition || user.preferredPosition,
+    playStyle: overrides.playStyle || user.playStyle,
+    selfSkills: overrides.selfSkills || { ...user.selfSkills },
+    adminSkills,
+    finalRating: computeFinalRating(adminSkills),
+    adminReviewed: overrides.adminReviewed ?? user.adminReviewed,
+    joinedAt: overrides.joinedAt || user.createdAt,
   };
 }
 
 function createInitialSeed(): AppDatabase {
-  const defaultPin = getInitialPin();
-
   const users: StoredUser[] = [
     createSeedUser({
       id: 'usr-didi',
       username: 'didi',
+      initialPassword: '123456',
       name: 'Didi Silva',
-      role: 'admin',
+      phone: '11990010001',
+      role: 'owner',
       avatarUrl: '/src/assets/images/avatar_didi_1795567439459.jpg',
       address: 'Rua das Acácias, 240 — Vila Olímpia, São Paulo - SP',
       dominantFoot: 'Destro',
       preferredPosition: 'Ala Direito',
+      playStyle: 'Ala veloz / 1x1',
       health: {
         emergencyContact: 'Camila Silva · (11) 99812-4410',
         healthPlan: 'Bradesco Saúde Top',
@@ -242,17 +314,19 @@ function createInitialSeed(): AppDatabase {
       },
       selfSkills: { habilidade: 9, preparoFisico: 8, chute: 8, defesa: 7, ataque: 9 },
       adminSkills: { habilidade: 9, preparoFisico: 8, chute: 8, defesa: 7, ataque: 9 },
-      pin: defaultPin,
     }),
     createSeedUser({
       id: 'usr-mario',
       username: 'mario',
+      initialPassword: '123456',
       name: 'Mário Costa',
+      phone: '11990010002',
       role: 'admin',
       avatarUrl: '/src/assets/images/avatar_mario_1795567439816.jpg',
       address: 'Av. Paulista, 1180, Apto 74 — Bela Vista, São Paulo - SP',
       dominantFoot: 'Destro',
       preferredPosition: 'Goleiro',
+      playStyle: 'Goleiro / Saída com os pés',
       health: {
         emergencyContact: 'Fernanda Costa · (11) 99144-3209',
         healthPlan: 'SulAmérica Especial',
@@ -262,17 +336,17 @@ function createInitialSeed(): AppDatabase {
       },
       selfSkills: { habilidade: 7, preparoFisico: 8, chute: 7, defesa: 9, ataque: 5 },
       adminSkills: { habilidade: 7, preparoFisico: 8, chute: 7, defesa: 10, ataque: 5 },
-      pin: defaultPin,
     }),
     createSeedUser({
       id: 'usr-lucas',
-      username: 'lucas',
       name: 'Lucas Ferreira',
+      phone: '11990010003',
       role: 'player',
       avatarUrl: '',
       address: 'Rua Vergueiro, 890 — Paraíso, São Paulo - SP',
       dominantFoot: 'Canhoto',
       preferredPosition: 'Ala Esquerdo',
+      playStyle: 'Armador de quadra',
       health: {
         emergencyContact: 'Marcos Ferreira · (11) 98765-1102',
         healthPlan: 'Unimed Paulistana',
@@ -282,17 +356,17 @@ function createInitialSeed(): AppDatabase {
       },
       selfSkills: { habilidade: 9, preparoFisico: 9, chute: 8, defesa: 7, ataque: 8 },
       adminSkills: { habilidade: 8, preparoFisico: 9, chute: 8, defesa: 7, ataque: 8 },
-      pin: defaultPin,
     }),
     createSeedUser({
       id: 'usr-rafael',
-      username: 'rafael',
       name: 'Rafael Mendes',
+      phone: '11990010004',
       role: 'player',
       avatarUrl: '',
       address: 'Rua Augusta, 1520 — Consolação, São Paulo - SP',
       dominantFoot: 'Destro',
       preferredPosition: 'Fixo',
+      playStyle: 'Fixo marcador',
       health: {
         emergencyContact: 'Paula Mendes · (11) 99601-7783',
         healthPlan: 'Amil 400',
@@ -302,17 +376,17 @@ function createInitialSeed(): AppDatabase {
       },
       selfSkills: { habilidade: 7, preparoFisico: 7, chute: 8, defesa: 9, ataque: 6 },
       adminSkills: { habilidade: 7, preparoFisico: 7, chute: 8, defesa: 9, ataque: 6 },
-      pin: defaultPin,
     }),
     createSeedUser({
       id: 'usr-bruno',
-      username: 'bruno',
       name: 'Bruno Rocha',
+      phone: '11990010005',
       role: 'player',
       avatarUrl: '',
       address: 'Rua Domingos de Morais, 450 — Vila Mariana, São Paulo - SP',
       dominantFoot: 'Ambidestro',
       preferredPosition: 'Pivô',
+      playStyle: 'Pivô de referência',
       health: {
         emergencyContact: 'Ricardo Rocha · (11) 98322-9045',
         healthPlan: 'Porto Seguro Saúde',
@@ -322,17 +396,17 @@ function createInitialSeed(): AppDatabase {
       },
       selfSkills: { habilidade: 8, preparoFisico: 6, chute: 9, defesa: 5, ataque: 9 },
       adminSkills: { habilidade: 8, preparoFisico: 6, chute: 9, defesa: 6, ataque: 9 },
-      pin: defaultPin,
     }),
     createSeedUser({
       id: 'usr-thiago',
-      username: 'thiago',
       name: 'Thiago Nogueira',
+      phone: '11990010006',
       role: 'player',
       avatarUrl: '',
       address: 'Rua Joaquim Floriano, 610 — Itaim Bibi, São Paulo - SP',
       dominantFoot: 'Destro',
       preferredPosition: 'Goleiro',
+      playStyle: 'Goleiro seguro',
       health: {
         emergencyContact: 'Juliana Nogueira · (11) 99200-1854',
         healthPlan: 'NotreDame Intermédica',
@@ -342,17 +416,17 @@ function createInitialSeed(): AppDatabase {
       },
       selfSkills: { habilidade: 6, preparoFisico: 7, chute: 6, defesa: 9, ataque: 4 },
       adminSkills: { habilidade: 6, preparoFisico: 7, chute: 6, defesa: 9, ataque: 4 },
-      pin: defaultPin,
     }),
     createSeedUser({
       id: 'usr-kaue',
-      username: 'kaue',
       name: 'Kauê Oliveira',
+      phone: '11990010007',
       role: 'player',
       avatarUrl: '',
       address: 'Av. Pompéia, 320 — Perdizes, São Paulo - SP',
       dominantFoot: 'Canhoto',
       preferredPosition: 'Ala Esquerdo',
+      playStyle: 'Ala veloz / 1x1',
       health: {
         emergencyContact: 'Sônia Oliveira · (11) 98119-5541',
         healthPlan: 'SUS / Cartão Nacional',
@@ -362,17 +436,17 @@ function createInitialSeed(): AppDatabase {
       },
       selfSkills: { habilidade: 8, preparoFisico: 8, chute: 7, defesa: 6, ataque: 8 },
       adminSkills: { habilidade: 7, preparoFisico: 8, chute: 7, defesa: 6, ataque: 8 },
-      pin: defaultPin,
     }),
     createSeedUser({
       id: 'usr-guilherme',
-      username: 'guilherme',
       name: 'Guilherme Alves',
+      phone: '11990010008',
       role: 'player',
       avatarUrl: '',
       address: 'Rua Clélia, 940 — Lapa, São Paulo - SP',
       dominantFoot: 'Destro',
       preferredPosition: 'Fixo',
+      playStyle: 'Fixo marcador',
       health: {
         emergencyContact: 'André Alves · (11) 97433-2298',
         healthPlan: 'Bradesco Saúde',
@@ -382,17 +456,17 @@ function createInitialSeed(): AppDatabase {
       },
       selfSkills: { habilidade: 7, preparoFisico: 8, chute: 7, defesa: 8, ataque: 7 },
       adminSkills: { habilidade: 7, preparoFisico: 8, chute: 7, defesa: 8, ataque: 7 },
-      pin: defaultPin,
     }),
     createSeedUser({
       id: 'usr-pedro',
-      username: 'pedro',
       name: 'Pedro Henrique',
+      phone: '11990010009',
       role: 'player',
       avatarUrl: '',
       address: 'Rua Cerro Corá, 512 — Alto de Pinheiros, São Paulo - SP',
       dominantFoot: 'Destro',
       preferredPosition: 'Pivô',
+      playStyle: 'Pivô de referência',
       health: {
         emergencyContact: 'Mariana Souza · (11) 99554-6012',
         healthPlan: 'Omint',
@@ -402,17 +476,17 @@ function createInitialSeed(): AppDatabase {
       },
       selfSkills: { habilidade: 8, preparoFisico: 7, chute: 8, defesa: 6, ataque: 8 },
       adminSkills: { habilidade: 7, preparoFisico: 7, chute: 8, defesa: 6, ataque: 8 },
-      pin: defaultPin,
     }),
     createSeedUser({
       id: 'usr-vitor',
-      username: 'vitor',
       name: 'Vitor Ribeiro',
+      phone: '11990010010',
       role: 'player',
       avatarUrl: '',
       address: 'Rua Cardeal Arcoverde, 1210 — Pinheiros, São Paulo - SP',
       dominantFoot: 'Canhoto',
       preferredPosition: 'Ala Direito',
+      playStyle: 'Ala veloz / 1x1',
       health: {
         emergencyContact: 'Lúcia Ribeiro · (11) 98441-3099',
         healthPlan: 'SulAmérica',
@@ -422,47 +496,126 @@ function createInitialSeed(): AppDatabase {
       },
       selfSkills: { habilidade: 6, preparoFisico: 9, chute: 7, defesa: 7, ataque: 7 },
       adminSkills: { habilidade: 6, preparoFisico: 9, chute: 7, defesa: 7, ataque: 7 },
-      pin: defaultPin,
+    }),
+    createSeedUser({
+      id: 'usr-vinicius',
+      name: 'Vinícius Souza',
+      phone: '11990010011',
+      role: 'player',
+      avatarUrl: '',
+      address: 'Rua Bela Cintra, 410 — Consolação, São Paulo - SP',
+      dominantFoot: 'Destro',
+      preferredPosition: 'Ala Direito',
+      playStyle: 'Ala veloz / 1x1',
+      health: {
+        emergencyContact: 'Carla Souza · (11) 99123-8877',
+        healthPlan: 'Unimed',
+        bloodType: 'O+',
+        healthIssues: 'Nenhum',
+        continuousMedication: 'Nenhum',
+      },
+      selfSkills: { habilidade: 8, preparoFisico: 8, chute: 7, defesa: 6, ataque: 8 },
+      adminSkills: { habilidade: 8, preparoFisico: 8, chute: 7, defesa: 6, ataque: 8 },
     }),
   ];
 
   const arenaGroupId = 'grp-arena-sul';
   const quintaGroupId = 'grp-quinta-vila';
 
-  const groups: PeladaGroup[] = [
+  const envSeedPassword = process.env.SEED_PELADA_PASSWORD?.trim();
+  const seedCred = envSeedPassword ? hashActionPassword(envSeedPassword) : null;
+
+  const arenaUsers = users.filter((u) => u.id !== 'usr-vinicius');
+  const vinicius = users.find((u) => u.id === 'usr-vinicius')!;
+
+  const groups: StoredGroup[] = [
     {
       id: arenaGroupId,
       name: 'Pelada Arena Sul · Terças',
       description: 'Futsal tradicional das terças à noite na quadra coberta da Vila Olímpia.',
+      sportType: 'futsal',
       dayOfWeek: 2,
       time: '20:30',
       location: 'Ginásio Arena Sul — Quadra 1',
       teamCount: 2,
       playersPerTeam: 5,
       autoSchedule: true,
+      ownerId: 'usr-didi',
+      actionPasswordHash: seedCred?.hash,
+      actionPasswordSalt: seedCred?.salt,
       createdBy: 'usr-didi',
       createdAt: new Date(Date.now() - 86400000 * 30).toISOString(),
-      members: users.map((u) =>
-        toGroupMember(u, u.id === 'usr-didi' || u.id === 'usr-mario' ? 'admin' : 'player'),
-      ),
+      members: [
+        ...arenaUsers.map((u) =>
+          toGroupMember(u, {
+            role:
+              u.id === 'usr-didi'
+                ? 'owner'
+                : u.id === 'usr-mario'
+                  ? 'admin'
+                  : 'player',
+          }),
+        ),
+        toGroupMember(vinicius, {
+          role: 'player',
+          approvalStatus: 'pending',
+          adminReviewed: false,
+        }),
+      ],
     },
     {
       id: quintaGroupId,
-      name: 'Pelada Quinta Show · Vila Mariana',
-      description: 'Pelada de quinta-feira em formato 3 times rotativos na Vila Mariana.',
+      name: 'Society Quinta Show · Vila Mariana',
+      description: 'Futebol Society semanal em campo sintético na Vila Mariana.',
+      sportType: 'society',
       dayOfWeek: 4,
       time: '21:00',
-      location: 'Quadra Coberta Vila Mariana — Piso Oficial',
+      location: 'Arena Vila Mariana — Campo Sintético 2',
       teamCount: 3,
-      playersPerTeam: 4,
+      playersPerTeam: 7,
       autoSchedule: true,
+      ownerId: 'usr-bruno',
+      actionPasswordHash: seedCred?.hash,
+      actionPasswordSalt: seedCred?.salt,
       createdBy: 'usr-bruno',
       createdAt: new Date(Date.now() - 86400000 * 14).toISOString(),
-      members: ['usr-bruno', 'usr-mario', 'usr-lucas', 'usr-kaue', 'usr-thiago', 'usr-pedro']
-        .map((id) => users.find((u) => u.id === id)!)
-        .map((u) =>
-          toGroupMember(u, u.id === 'usr-bruno' || u.id === 'usr-mario' ? 'admin' : 'player'),
-        ),
+      members: [
+        toGroupMember(users.find((u) => u.id === 'usr-bruno')!, {
+          role: 'owner',
+          preferredPosition: 'Atacante',
+          playStyle: 'Ponta de velocidade',
+          adminSkills: { habilidade: 9, preparoFisico: 7, chute: 9, defesa: 5, ataque: 9 },
+        }),
+        toGroupMember(users.find((u) => u.id === 'usr-mario')!, {
+          role: 'admin',
+          preferredPosition: 'Zagueiro',
+          playStyle: 'Zagueiro de cobertura',
+          // Nota diferente nesta pelada de Society!
+          selfSkills: { habilidade: 6, preparoFisico: 7, chute: 6, defesa: 8, ataque: 5 },
+          adminSkills: { habilidade: 6, preparoFisico: 7, chute: 6, defesa: 8, ataque: 5 },
+        }),
+        toGroupMember(users.find((u) => u.id === 'usr-lucas')!, {
+          role: 'player',
+          preferredPosition: 'Meio-Campo',
+          playStyle: 'Armador central',
+          adminSkills: { habilidade: 9, preparoFisico: 8, chute: 8, defesa: 7, ataque: 9 },
+        }),
+        toGroupMember(users.find((u) => u.id === 'usr-kaue')!, {
+          role: 'player',
+          preferredPosition: 'Ala Esquerdo',
+          playStyle: 'Box-to-box (ida e volta)',
+        }),
+        toGroupMember(users.find((u) => u.id === 'usr-thiago')!, {
+          role: 'player',
+          preferredPosition: 'Goleiro',
+          playStyle: 'Goleiro seguro',
+        }),
+        toGroupMember(users.find((u) => u.id === 'usr-pedro')!, {
+          role: 'player',
+          preferredPosition: 'Atacante',
+          playStyle: 'Ponta de velocidade',
+        }),
+      ],
     },
   ];
 
@@ -566,7 +719,6 @@ function createInitialSeed(): AppDatabase {
       createdBy: 'usr-didi',
       createdAt: new Date().toISOString(),
     },
-    // Caixa independente da Pelada Quinta Show
     {
       id: 'fin-q1',
       groupId: quintaGroupId,
@@ -583,7 +735,7 @@ function createInitialSeed(): AppDatabase {
       groupId: quintaGroupId,
       type: 'expense',
       date: formatMonthOffset(0, 7),
-      description: 'Aluguel quadra Vila Mariana',
+      description: 'Aluguel campo sintético Vila Mariana',
       category: 'Aluguel de Quadra',
       amount: 460,
       createdBy: 'usr-bruno',
@@ -602,9 +754,9 @@ function createInitialSeed(): AppDatabase {
     },
   ];
 
-  const arenaMembers = getGroupMemberProfiles(
-    { schemaVersion: 2, users, groups, finance: [], peladas: [] },
-    groups[0],
+  const tempDb: AppDatabase = { schemaVersion: 3, users, groups, finance: [], peladas: [] };
+  const arenaMembers = getGroupMemberProfiles(tempDb, groups[0]).filter(
+    (m) => m.approvalStatus === 'approved',
   );
   const arenaIds = arenaMembers.map((u) => u.id);
 
@@ -629,11 +781,10 @@ function createInitialSeed(): AppDatabase {
 
   const todayDraw = drawBalancedTeams(arenaMembers.slice(0, 8), 2, 5);
 
-  const quintaMembers = getGroupMemberProfiles(
-    { schemaVersion: 2, users, groups, finance: [], peladas: [] },
-    groups[1],
+  const quintaMembers = getGroupMemberProfiles(tempDb, groups[1]).filter(
+    (m) => m.approvalStatus === 'approved',
   );
-  const quintaDraw = drawBalancedTeams(quintaMembers, 3, 4);
+  const quintaDraw = drawBalancedTeams(quintaMembers, 3, 7);
 
   const peladas: PeladaSession[] = [
     {
@@ -747,12 +898,12 @@ function createInitialSeed(): AppDatabase {
     {
       id: 'pel-quinta-1',
       groupId: quintaGroupId,
-      title: 'Quinta Show · Edição da Semana',
+      title: 'Society Quinta Show · Edição da Semana',
       date: formatDateOffset(2),
       time: '21:00',
-      location: 'Quadra Coberta Vila Mariana — Piso Oficial',
+      location: 'Arena Vila Mariana — Campo Sintético 2',
       teamCount: 3,
-      playersPerTeam: 4,
+      playersPerTeam: 7,
       status: 'scheduled',
       presentPlayerIds: quintaMembers.map((m) => m.id),
       teams: quintaDraw.teams,
@@ -772,7 +923,7 @@ function createInitialSeed(): AppDatabase {
     },
   ];
 
-  return { schemaVersion: 2, users, groups, finance, peladas };
+  return { schemaVersion: 3, users, groups, finance, peladas };
 }
 
 export function getNextOccurrenceForGroup(group: {
@@ -815,7 +966,12 @@ export function syncRecurringPeladas(db: AppDatabase): boolean {
     );
     if (alreadyExists) continue;
 
-    const emptyDraw = drawBalancedTeams([], group.teamCount, group.playersPerTeam || 5);
+    const sportCfg = getSportConfig(group.sportType);
+    const emptyDraw = drawBalancedTeams(
+      [],
+      group.teamCount,
+      group.playersPerTeam || sportCfg.defaultPlayersPerTeam,
+    );
     db.peladas.unshift({
       id: `pel-${crypto.randomUUID().slice(0, 8)}`,
       groupId: group.id,
@@ -825,7 +981,7 @@ export function syncRecurringPeladas(db: AppDatabase): boolean {
       scheduledAt,
       location: group.location,
       teamCount: group.teamCount,
-      playersPerTeam: group.playersPerTeam || 5,
+      playersPerTeam: group.playersPerTeam || sportCfg.defaultPlayersPerTeam,
       status: 'scheduled',
       presentPlayerIds: [],
       teams: emptyDraw.teams,
@@ -851,6 +1007,91 @@ export function syncRecurringPeladas(db: AppDatabase): boolean {
   return changed;
 }
 
+const DEFAULT_ACCOUNTS: Record<string, { username: string; password: string }> = {
+  'usr-didi': { username: 'didi', password: '123456' },
+  'usr-mario': { username: 'mario', password: '123456' },
+};
+
+function ensureDefaultAccounts(db: AppDatabase): boolean {
+  let changed = false;
+  for (const [id, spec] of Object.entries(DEFAULT_ACCOUNTS)) {
+    const user = db.users.find((u) => u.id === id);
+    if (!user) continue;
+    if (!user.username) {
+      user.username = spec.username;
+      changed = true;
+    }
+    if (!user.passwordHash || !user.passwordSalt) {
+      const { hash, salt } = hashActionPassword(spec.password);
+      user.passwordHash = hash;
+      user.passwordSalt = salt;
+      user.profileCompleted = true;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+function migrateToV3(rawDb: Partial<AppDatabase>): AppDatabase {
+  const users = Array.isArray(rawDb.users) ? rawDb.users : [];
+  users.forEach((u, idx) => {
+    const normalized = normalizePhone(u.phone || '');
+    if (typeof u.profileCompleted !== 'boolean') {
+      u.phone =
+        normalized.length >= 10
+          ? normalized
+          : `1199001${String(idx + 1).padStart(4, '0')}`;
+      u.profileCompleted = true;
+    } else {
+      u.phone = normalized;
+    }
+    if (!u.playStyle) u.playStyle = 'Ala veloz / 1x1';
+    if (!u.approvalStatus) u.approvalStatus = 'approved';
+  });
+
+  const userMap = new Map(users.map((u) => [u.id, u]));
+  const rawGroups = Array.isArray(rawDb.groups) ? (rawDb.groups as StoredGroup[]) : [];
+
+  for (const g of rawGroups) {
+    const sportType: SportType = isValidSportType(g.sportType) ? g.sportType : 'futsal';
+    g.sportType = sportType;
+    const sportCfg = getSportConfig(sportType);
+    if (!g.playersPerTeam) g.playersPerTeam = sportCfg.defaultPlayersPerTeam;
+    if (!Array.isArray(g.members)) g.members = [];
+    if (!g.ownerId) g.ownerId = g.createdBy || g.members[0]?.playerId || '';
+
+    for (const m of g.members) {
+      const u = userMap.get(m.playerId);
+      if (!m.approvalStatus) m.approvalStatus = 'approved';
+      if (!m.role) m.role = 'player';
+      if (m.playerId === g.ownerId) m.role = 'owner';
+      if (!m.dominantFoot) m.dominantFoot = u?.dominantFoot || 'Destro';
+      if (!m.preferredPosition) {
+        m.preferredPosition = u?.preferredPosition || sportCfg.defaultPosition;
+      }
+      if (!m.playStyle) m.playStyle = u?.playStyle || sportCfg.defaultPlayStyle;
+      if (!m.selfSkills) {
+        m.selfSkills = u?.selfSkills
+          ? { ...u.selfSkills }
+          : { ...m.adminSkills };
+      }
+    }
+  }
+
+  const peladas = Array.isArray(rawDb.peladas) ? rawDb.peladas : [];
+  for (const p of peladas) {
+    if (!p.playersPerTeam) p.playersPerTeam = 5;
+  }
+
+  return {
+    schemaVersion: 3,
+    users,
+    groups: rawGroups,
+    finance: Array.isArray(rawDb.finance) ? rawDb.finance : [],
+    peladas,
+  };
+}
+
 let memoryDb: AppDatabase | null = null;
 const dataFilePath = resolveDataFile();
 
@@ -861,26 +1102,25 @@ export function getDb(): AppDatabase {
       const raw = fs.readFileSync(dataFilePath, 'utf8');
       const parsed = JSON.parse(raw) as Partial<AppDatabase>;
       if (parsed && Array.isArray(parsed.users) && parsed.users.length > 0) {
-        if (parsed.schemaVersion === 2 && Array.isArray(parsed.groups)) {
-          const db = parsed as AppDatabase;
-          for (const g of db.groups) {
-            if (!g.playersPerTeam) g.playersPerTeam = 5;
-            if (!Array.isArray(g.members)) g.members = [];
-          }
-          for (const p of db.peladas) {
-            if (!p.playersPerTeam) p.playersPerTeam = 5;
-          }
-          memoryDb = db;
+        if (
+          (parsed.schemaVersion === 3 || parsed.schemaVersion === 2) &&
+          Array.isArray(parsed.groups)
+        ) {
+          memoryDb = migrateToV3(parsed);
+          const defaultsUpdated = ensureDefaultAccounts(memoryDb);
           syncRecurringPeladas(memoryDb);
+          if (parsed.schemaVersion !== 3 || defaultsUpdated) {
+            saveDb(memoryDb);
+          }
           return memoryDb;
         }
-        // Migrate v1 data into v2 default group + second demo group if needed
+        // Migrate v1 data into v3
         const seed = createInitialSeed();
         const defaultGroupId = seed.groups[0].id;
         const users = parsed.users as StoredUser[];
-        const migratedGroup: PeladaGroup = {
+        const migratedGroup: StoredGroup = {
           ...seed.groups[0],
-          members: users.map((u) => toGroupMember(u, u.role)),
+          members: users.map((u) => toGroupMember(u, { role: u.role })),
         };
         const migratedFinance = (parsed.finance || []).map((f) => ({
           ...f,
@@ -891,13 +1131,13 @@ export function getDb(): AppDatabase {
           groupId: (p as PeladaSession).groupId || defaultGroupId,
           playersPerTeam: p.playersPerTeam || 5,
         }));
-        memoryDb = {
-          schemaVersion: 2,
+        memoryDb = migrateToV3({
+          schemaVersion: 3,
           users,
           groups: [migratedGroup, seed.groups[1]],
           finance: [...migratedFinance, ...seed.finance.filter((f) => f.groupId !== defaultGroupId)],
           peladas: [...migratedPeladas, ...seed.peladas.filter((p) => p.groupId !== defaultGroupId)],
-        };
+        });
         syncRecurringPeladas(memoryDb);
         saveDb(memoryDb);
         return memoryDb;

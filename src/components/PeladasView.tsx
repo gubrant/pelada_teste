@@ -29,6 +29,7 @@ import {
   formatTimeFromMs,
   getAttendanceDeadlineMs,
 } from '../utils/peladaTime';
+import { getSportConfig } from '../utils/sportConfig';
 import { PlayerAvatar } from './PlayerAvatar';
 
 interface PeladasViewProps {
@@ -86,8 +87,15 @@ export function PeladasView({
   onCastVote,
   onOpenLive,
 }: PeladasViewProps) {
-  const isAdmin = currentUser.role === 'admin';
-  const activePlayers = useMemo(() => players.filter((p) => p.active), [players]);
+  const isAdmin =
+    (currentUser.role === 'owner' || currentUser.role === 'admin') &&
+    currentUser.approvalStatus === 'approved';
+  const sportCfg = getSportConfig(activeGroup.sportType);
+
+  const activePlayers = useMemo(
+    () => players.filter((p) => p.active && p.approvalStatus === 'approved'),
+    [players],
+  );
   const playerMap = useMemo(
     () => new Map(players.map((p) => [p.id, p])),
     [players],
@@ -108,20 +116,18 @@ export function PeladasView({
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
-  // Create pelada form defaulted from activeGroup
   const [title, setTitle] = useState(activeGroup.name);
   const [date, setDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [time, setTime] = useState(activeGroup.time || '20:30');
   const [location, setLocation] = useState(activeGroup.location);
   const [teamCount, setTeamCount] = useState(activeGroup.teamCount || 2);
   const [playersPerTeam, setPlayersPerTeam] = useState(
-    activeGroup.playersPerTeam || 5,
+    activeGroup.playersPerTeam || sportCfg.defaultPlayersPerTeam,
   );
 
-  // Admin draw config controls synced with selected pelada
   const [drawTeamCount, setDrawTeamCount] = useState(selectedPelada?.teamCount || 2);
   const [drawPlayersPerTeam, setDrawPlayersPerTeam] = useState(
-    selectedPelada?.playersPerTeam || 5,
+    selectedPelada?.playersPerTeam || sportCfg.defaultPlayersPerTeam,
   );
 
   useEffect(() => {
@@ -129,14 +135,16 @@ export function PeladasView({
     setTime(activeGroup.time || '20:30');
     setLocation(activeGroup.location);
     setTeamCount(activeGroup.teamCount || 2);
-    setPlayersPerTeam(activeGroup.playersPerTeam || 5);
-  }, [activeGroup.id]);
+    setPlayersPerTeam(activeGroup.playersPerTeam || sportCfg.defaultPlayersPerTeam);
+  }, [activeGroup.id, activeGroup.name, activeGroup.time, activeGroup.location, activeGroup.teamCount, activeGroup.playersPerTeam, sportCfg.defaultPlayersPerTeam]);
 
   useEffect(() => {
     if (!selectedPelada) return;
     setDrawTeamCount(selectedPelada.teamCount || 2);
-    setDrawPlayersPerTeam(selectedPelada.playersPerTeam || 5);
-  }, [selectedPelada?.id, selectedPelada?.teamCount, selectedPelada?.playersPerTeam]);
+    setDrawPlayersPerTeam(
+      selectedPelada.playersPerTeam || sportCfg.defaultPlayersPerTeam,
+    );
+  }, [selectedPelada?.id, selectedPelada?.teamCount, selectedPelada?.playersPerTeam, sportCfg.defaultPlayersPerTeam]);
 
   const deadlineMs = selectedPelada
     ? getAttendanceDeadlineMs(selectedPelada)
@@ -288,29 +296,27 @@ export function PeladasView({
   }, [selectedPelada, currentUser.id]);
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-4 sm:space-y-6">
       {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
-          <h1 className="text-2xl sm:text-3xl font-display font-bold text-slate-900">
+          <h1 className="text-xl sm:text-2xl font-display font-bold text-slate-900">
             Peladas, Times & Votação
           </h1>
-          <p className="text-sm text-slate-600 mt-0.5">
-            Confirme presença até 1h antes do jogo, sorteie times equilibrados e vote no craque.
+          <p className="text-xs sm:text-sm text-slate-600 mt-0.5">
+            Confirme presença até 1h antes do jogo, sorteie os times e vote no craque.
           </p>
         </div>
 
         {isAdmin && (
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => setShowCreateModal(true)}
-              className="min-h-[44px] px-5 py-2.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-sm font-semibold flex items-center justify-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Plus className="w-4 h-4" />
-              <span>Agendar Jogo</span>
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={() => setShowCreateModal(true)}
+            className="min-h-[44px] px-5 rounded-xl bg-emerald-700 active:bg-emerald-800 text-white text-sm font-semibold flex items-center justify-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Plus className="w-4 h-4" />
+            <span>Agendar Jogo</span>
+          </button>
         )}
       </div>
 
@@ -332,12 +338,12 @@ export function PeladasView({
                 key={pel.id}
                 type="button"
                 onClick={() => onSelectPelada(pel.id)}
-                className={`min-h-[48px] px-4 py-2 rounded-xl border text-left transition-colors shrink-0 cursor-pointer ${
+                className={`min-h-[46px] px-3.5 py-2 rounded-xl border text-left shrink-0 cursor-pointer ${
                   selected
                     ? 'bg-slate-900 border-slate-900 text-white'
                     : pel.status === 'cancelled'
-                      ? 'bg-red-50/50 border-red-200 text-slate-700 hover:border-red-300'
-                      : 'bg-white border-slate-200 text-slate-800 hover:border-slate-300'
+                      ? 'bg-red-50 border-red-200 text-slate-700'
+                      : 'bg-white border-slate-200 text-slate-800'
                 }`}
               >
                 <p className="text-xs font-semibold whitespace-nowrap">
@@ -367,13 +373,13 @@ export function PeladasView({
       )}
 
       {!selectedPelada ? (
-        <div className="bg-white border border-slate-200 rounded-2xl p-10 text-center text-sm text-slate-500">
+        <div className="bg-white border border-slate-200 rounded-xl p-8 text-center text-sm text-slate-500">
           Nenhuma pelada cadastrada ainda.
         </div>
       ) : (
-        <div className="space-y-6">
+        <div className="space-y-4 sm:space-y-6">
           {/* Selected Pelada Summary Bar */}
-          <div className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-6 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
             <div>
               <div className="flex flex-wrap items-center gap-2 text-xs font-medium">
                 <span
@@ -386,30 +392,20 @@ export function PeladasView({
                   {selectedPelada.status === 'live'
                     ? 'Partida Ao Vivo'
                     : selectedPelada.status === 'completed'
-                      ? 'Pelada Concluída · Votação Liberada'
+                      ? 'Concluída · Votação Liberada'
                       : selectedPelada.status === 'cancelled'
                         ? 'Pelada Cancelada'
                         : 'Pelada Agendada'}
                 </span>
-                <span aria-hidden="true" className="text-slate-400">
-                  ·
-                </span>
+                <span className="text-slate-400">·</span>
                 <span className="font-mono tabular-nums text-slate-500">
                   {formatDateBR(selectedPelada.date)} às {selectedPelada.time}
                 </span>
-                {selectedPelada.autoScheduled && (
-                  <>
-                    <span aria-hidden="true" className="text-slate-400">
-                      ·
-                    </span>
-                    <span className="text-slate-600">Agendamento automático semanal</span>
-                  </>
-                )}
               </div>
-              <h2 className="text-xl sm:text-2xl font-display font-bold text-slate-900 mt-1">
+              <h2 className="text-lg sm:text-2xl font-display font-bold text-slate-900 mt-1">
                 {selectedPelada.title}
               </h2>
-              <p className="text-sm text-slate-600 mt-1 flex flex-wrap items-center gap-x-4 gap-y-1">
+              <p className="text-xs sm:text-sm text-slate-600 mt-1 flex flex-wrap items-center gap-x-4 gap-y-1">
                 <span className="inline-flex items-center gap-1.5">
                   <MapPin className="w-4 h-4 text-slate-400" />
                   {selectedPelada.location}
@@ -417,7 +413,8 @@ export function PeladasView({
                 <span className="inline-flex items-center gap-1.5 font-mono tabular-nums">
                   <Users className="w-4 h-4 text-slate-400" />
                   {selectedPelada.presentPlayerIds.length} confirmados ·{' '}
-                  {selectedPelada.teamCount} times de {selectedPelada.playersPerTeam || 5}
+                  {selectedPelada.teamCount}×
+                  {selectedPelada.playersPerTeam || sportCfg.defaultPlayersPerTeam}
                 </span>
               </p>
             </div>
@@ -428,12 +425,12 @@ export function PeladasView({
                   type="button"
                   disabled={!canSelfToggle}
                   onClick={() => handleAttendanceToggle(selectedPelada.id)}
-                  className={`min-h-[44px] px-4 rounded-xl text-sm font-semibold border inline-flex items-center gap-2 ${
+                  className={`min-h-[44px] px-4 rounded-xl text-xs sm:text-sm font-semibold border inline-flex items-center gap-1.5 ${
                     !canSelfToggle
                       ? 'bg-slate-100 border-slate-200 text-slate-400 cursor-not-allowed'
                       : selectedPelada.presentPlayerIds.includes(currentUser.id)
                         ? 'bg-emerald-50 border-emerald-200 text-emerald-800 cursor-pointer'
-                        : 'bg-white border-slate-300 text-slate-800 hover:bg-slate-50 cursor-pointer'
+                        : 'bg-white border-slate-300 text-slate-800 active:bg-slate-50 cursor-pointer'
                   }`}
                 >
                   <Check className="w-4 h-4" />
@@ -451,10 +448,10 @@ export function PeladasView({
                 <button
                   type="button"
                   onClick={() => onOpenLive(selectedPelada.id)}
-                  className="min-h-[44px] px-5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold inline-flex items-center gap-2 cursor-pointer"
+                  className="min-h-[44px] px-4 rounded-xl bg-slate-900 active:bg-slate-800 text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                 >
                   <Radio className="w-4 h-4 text-emerald-400" />
-                  <span>Painel Ao Vivo</span>
+                  <span>Ao Vivo</span>
                 </button>
               )}
 
@@ -464,10 +461,10 @@ export function PeladasView({
                   <button
                     type="button"
                     onClick={() => setShowCancelModal(true)}
-                    className="min-h-[44px] px-4 rounded-xl border border-red-200 bg-red-50 hover:bg-red-100 text-red-700 text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                    className="min-h-[44px] px-3.5 rounded-xl border border-red-200 bg-red-50 active:bg-red-100 text-red-700 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                   >
                     <Ban className="w-4 h-4" />
-                    <span>Cancelar Pelada</span>
+                    <span>Cancelar</span>
                   </button>
                 )}
 
@@ -475,10 +472,10 @@ export function PeladasView({
                 <button
                   type="button"
                   onClick={() => onReactivatePelada(selectedPelada.id)}
-                  className="min-h-[44px] px-4 rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  className="min-h-[44px] px-3.5 rounded-xl border border-emerald-200 bg-emerald-50 text-emerald-800 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                 >
                   <RotateCcw className="w-4 h-4" />
-                  <span>Reativar Pelada</span>
+                  <span>Reativar</span>
                 </button>
               )}
 
@@ -508,7 +505,7 @@ export function PeladasView({
                     type="button"
                     aria-label="Excluir pelada"
                     onClick={() => setConfirmDeleteId(selectedPelada.id)}
-                    className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl border border-slate-200 text-slate-500 hover:text-red-600 hover:bg-red-50 cursor-pointer"
+                    className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl border border-slate-200 text-slate-500 active:text-red-600 cursor-pointer"
                   >
                     <Trash2 className="w-4 h-4" />
                   </button>
@@ -517,22 +514,16 @@ export function PeladasView({
             </div>
           </div>
 
-          {/* Cancelled Banner */}
           {selectedPelada.status === 'cancelled' && (
-            <div className="rounded-2xl border border-red-200 bg-red-50 p-5 sm:p-6 flex items-start gap-3">
+            <div className="rounded-xl border border-red-200 bg-red-50 p-4 flex items-start gap-3">
               <Ban className="w-5 h-5 text-red-700 shrink-0 mt-0.5" />
               <div>
-                <h3 className="text-base font-display font-bold text-red-900">
-                  Esta pelada foi cancelada pela administração
+                <h3 className="text-sm font-display font-bold text-red-900">
+                  Pelada cancelada pela administração
                 </h3>
-                <p className="text-sm text-red-800 mt-1">
+                <p className="text-xs text-red-800 mt-1">
                   Motivo: {selectedPelada.cancellationReason || 'Cancelada pela administração'}
                 </p>
-                {!isAdmin && (
-                  <p className="text-xs text-red-700 mt-1.5">
-                    Apenas administradores podem cancelar ou reativar uma pelada.
-                  </p>
-                )}
               </div>
             </div>
           )}
@@ -540,16 +531,16 @@ export function PeladasView({
           {/* Lista de Presença */}
           {selectedPelada.status !== 'completed' &&
             selectedPelada.status !== 'cancelled' && (
-              <div className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-4">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-4 border-b border-slate-200">
+              <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-6 space-y-3.5">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-slate-200">
                   <div>
                     <h3 className="text-base font-display font-bold text-slate-900">
                       Lista de Presença ({selectedPelada.presentPlayerIds.length})
                     </h3>
                     <p className="text-xs text-slate-500 mt-0.5">
                       {isAdmin
-                        ? 'Atletas devem confirmar até 1h antes do jogo; administradores podem ajustar a lista a qualquer momento.'
-                        : 'Confirme sua presença até 1h antes do início da partida.'}
+                        ? 'Atletas confirmam até 1h antes; admins podem ajustar a qualquer momento.'
+                        : 'Confirme até 1h antes do início para entrar no sorteio.'}
                     </p>
                   </div>
 
@@ -563,9 +554,8 @@ export function PeladasView({
                   </div>
                 </div>
 
-                {/* Aviso explícito da regra de 1 hora */}
                 <div
-                  className={`rounded-xl border px-4 py-3 text-xs flex items-start gap-2.5 ${
+                  className={`rounded-xl border px-3.5 py-2.5 text-xs flex items-start gap-2 ${
                     deadlinePassed
                       ? 'bg-amber-50 border-amber-200 text-amber-900'
                       : 'bg-slate-50 border-slate-200 text-slate-700'
@@ -574,12 +564,12 @@ export function PeladasView({
                   <Clock className="w-4 h-4 shrink-0 mt-0.5 text-amber-700" />
                   <p>
                     {deadlinePassed
-                      ? 'O prazo de confirmação para atletas encerrou 1 hora antes do jogo. A lista está fechada para o sorteio equilibrado dos times.'
-                      : `Importante: a presença deve ser confirmada até 1h antes do jogo (até ${formatTimeFromMs(deadlineMs)} de ${formatDateBR(selectedPelada.date)}) para o sorteio dos times.`}
+                      ? 'O prazo encerrou 1 hora antes do jogo. Lista fechada para o sorteio dos times.'
+                      : `Confirme presença até 1h antes do jogo (${formatTimeFromMs(deadlineMs)} de ${formatDateBR(selectedPelada.date)}) para o sorteio dos times.`}
                   </p>
                 </div>
 
-                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-2.5">
+                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-2">
                   {activePlayers.map((player) => {
                     const present = selectedPelada.presentPlayerIds.includes(player.id);
                     const canToggle =
@@ -590,11 +580,11 @@ export function PeladasView({
                         type="button"
                         disabled={!canToggle}
                         onClick={() => handleAttendanceToggle(selectedPelada.id, player.id)}
-                        className={`min-h-[48px] px-3 py-2 rounded-xl border text-left flex items-center gap-2.5 transition-colors ${
+                        className={`min-h-[48px] px-2.5 py-2 rounded-xl border text-left flex items-center gap-2 ${
                           present
-                            ? 'bg-emerald-50/70 border-emerald-600 text-slate-900'
+                            ? 'bg-emerald-50 border-emerald-600 text-slate-900'
                             : 'bg-white border-slate-200 text-slate-500 opacity-75'
-                        } ${canToggle ? 'cursor-pointer hover:border-emerald-700' : 'cursor-default'}`}
+                        } ${canToggle ? 'cursor-pointer' : 'cursor-default'}`}
                       >
                         <PlayerAvatar name={player.name} src={player.avatarUrl} size="sm" />
                         <div className="min-w-0 flex-1">
@@ -615,26 +605,26 @@ export function PeladasView({
               </div>
             )}
 
-          {/* Times Formados & Balanceamento */}
+          {/* Times Formados */}
           {selectedPelada.status !== 'cancelled' && (
-            <div className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-5">
-              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-4 border-b border-slate-200">
+            <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-6 space-y-4">
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pb-3 border-b border-slate-200">
                 <div>
-                  <h3 className="text-lg font-display font-bold text-slate-900">
+                  <h3 className="text-base sm:text-lg font-display font-bold text-slate-900">
                     Times Equilibrados
                   </h3>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    Configuração definida:{' '}
+                    Configuração:{' '}
                     <span className="font-mono tabular-nums font-medium text-slate-700">
-                      {selectedPelada.teamCount} times × {selectedPelada.playersPerTeam || 5} atletas/time
+                      {selectedPelada.teamCount} times ×{' '}
+                      {selectedPelada.playersPerTeam || sportCfg.defaultPlayersPerTeam} atletas
                     </span>{' '}
                     ({selectedPelada.presentPlayerIds.length} confirmados).
-                    {isAdmin && ' Arraste atletas entre os times ou use os botões rápidos.'}
                   </p>
                 </div>
 
                 {isAdmin && selectedPelada.status !== 'completed' && (
-                  <div className="flex flex-wrap items-end gap-2.5">
+                  <div className="flex flex-wrap items-end gap-2">
                     <div>
                       <label className="block text-[11px] font-medium text-slate-600 mb-1">
                         Qtd. times
@@ -663,7 +653,7 @@ export function PeladasView({
                         onChange={(e) => setDrawPlayersPerTeam(Number(e.target.value))}
                         className="h-11 px-3 rounded-xl border border-slate-300 bg-white text-xs sm:text-sm font-semibold text-slate-800 cursor-pointer"
                       >
-                        {[3, 4, 5, 6, 7, 8, 9, 10].map((num) => (
+                        {[3, 4, 5, 6, 7, 8, 9, 10, 11].map((num) => (
                           <option key={num} value={num}>
                             {num} atletas
                           </option>
@@ -675,7 +665,7 @@ export function PeladasView({
                       type="button"
                       onClick={() => handleDraw(drawTeamCount, drawPlayersPerTeam)}
                       disabled={busyAction === 'draw'}
-                      className="min-h-[44px] px-4 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-2 cursor-pointer"
+                      className="min-h-[44px] px-4 rounded-xl bg-emerald-700 active:bg-emerald-800 text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                     >
                       <Shuffle className="w-4 h-4" />
                       <span>
@@ -687,14 +677,14 @@ export function PeladasView({
               </div>
 
               {selectedPelada.adjustmentNote && (
-                <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900 flex items-start gap-2.5">
+                <div className="rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900 flex items-start gap-2">
                   <Info className="w-4 h-4 shrink-0 mt-0.5 text-amber-700" />
                   <p>{selectedPelada.adjustmentNote}</p>
                 </div>
               )}
 
               <div
-                className={`grid grid-cols-1 gap-4 ${
+                className={`grid grid-cols-1 gap-3 sm:gap-4 ${
                   selectedPelada.teams.length === 2
                     ? 'md:grid-cols-2'
                     : selectedPelada.teams.length === 3
@@ -734,20 +724,20 @@ export function PeladasView({
                           setDraggedPlayer(null);
                         }
                       }}
-                      className={`rounded-2xl border overflow-hidden transition-colors ${
+                      className={`rounded-xl border overflow-hidden ${
                         dragOverTeamId === team.id
-                          ? 'border-emerald-600 ring-2 ring-emerald-500/30 bg-emerald-50/30'
+                          ? 'border-emerald-600 bg-emerald-50/40'
                           : 'border-slate-200 bg-white'
                       }`}
                     >
                       <div
-                        className={`px-4 py-3 flex items-center justify-between ${TEAM_HEADER_STYLES[team.color]}`}
+                        className={`px-4 py-2.5 flex items-center justify-between ${TEAM_HEADER_STYLES[team.color]}`}
                       >
-                        <span className="font-display font-bold text-base">
+                        <span className="font-display font-bold text-sm sm:text-base">
                           {team.name}
                         </span>
                         <span className="text-xs font-mono tabular-nums opacity-95">
-                          {members.length} atl · Média {avg.toFixed(1)}
+                          {members.length} atl · {avg.toFixed(1)}
                         </span>
                       </div>
 
@@ -771,9 +761,9 @@ export function PeladasView({
                                 setDraggedPlayer(null);
                                 setDragOverTeamId(null);
                               }}
-                              className="p-3 flex items-center justify-between gap-2 hover:bg-slate-50"
+                              className="p-2.5 sm:p-3 flex items-center justify-between gap-2"
                             >
-                              <div className="flex items-center gap-2.5 min-w-0">
+                              <div className="flex items-center gap-2 min-w-0">
                                 {isAdmin && selectedPelada.status !== 'completed' && (
                                   <GripVertical className="w-4 h-4 text-slate-300 shrink-0 hidden sm:block cursor-grab" />
                                 )}
@@ -807,7 +797,7 @@ export function PeladasView({
                                         onClick={() =>
                                           movePlayerToTeam(member.id, team.id, other.id)
                                         }
-                                        className="min-w-[32px] min-h-[34px] px-2 rounded-lg border border-slate-200 hover:border-emerald-600 hover:text-emerald-700 text-[11px] font-mono font-semibold text-slate-600 cursor-pointer"
+                                        className="min-w-[34px] min-h-[36px] px-2 rounded-lg border border-slate-200 active:border-emerald-600 text-[11px] font-mono font-semibold text-slate-600 cursor-pointer"
                                       >
                                         →{other.name.replace('Time ', '')}
                                       </button>
@@ -827,18 +817,18 @@ export function PeladasView({
 
           {/* Votação Pós-Jogo */}
           {selectedPelada.status !== 'cancelled' && (
-            <div className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-5">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-200">
-                <div className="flex items-start gap-3">
+            <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-6 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-slate-200">
+                <div className="flex items-start gap-2.5">
                   <Vote className="w-5 h-5 text-emerald-700 shrink-0 mt-0.5" />
                   <div>
-                    <h3 className="text-lg font-display font-bold text-slate-900">
-                      Votação Pós-Jogo · Craque da Pelada
+                    <h3 className="text-base sm:text-lg font-display font-bold text-slate-900">
+                      Votação · Craque da Pelada
                     </h3>
                     <p className="text-xs text-slate-500 mt-0.5">
                       {selectedPelada.status === 'completed'
-                        ? 'Liberada para atletas presentes. Regra: 1 voto por peladeiro e proibido votar em si mesmo.'
-                        : 'A votação será liberada automaticamente quando o Administrador encerrar a pelada no Painel Ao Vivo.'}
+                        ? '1 voto por peladeiro presente (proibido votar em si mesmo).'
+                        : 'Liberada após o admin encerrar o jogo no Ao Vivo.'}
                     </p>
                   </div>
                 </div>
@@ -848,8 +838,8 @@ export function PeladasView({
               </div>
 
               {selectedPelada.status !== 'completed' ? (
-                <div className="py-6 text-center text-sm text-slate-500">
-                  Partida ainda não concluída. Acompanhe ou encerre pelo{' '}
+                <div className="py-5 text-center text-sm text-slate-500">
+                  Partida não concluída. Acompanhe pelo{' '}
                   <button
                     type="button"
                     onClick={() => onOpenLive(selectedPelada.id)}
@@ -883,7 +873,7 @@ export function PeladasView({
                       return (
                         <div
                           key={candidate.id}
-                          className={`rounded-xl border p-4 flex flex-col justify-between gap-3 ${
+                          className={`rounded-xl border p-3.5 flex flex-col justify-between gap-2.5 ${
                             isMyChoice
                               ? 'border-emerald-700 bg-emerald-50/40'
                               : isLeader
@@ -891,27 +881,25 @@ export function PeladasView({
                                 : 'border-slate-200 bg-white'
                           }`}
                         >
-                          <div className="flex items-center justify-between gap-3">
-                            <div className="flex items-center gap-2.5 min-w-0">
-                              <PlayerAvatar
-                                name={candidate.name}
-                                src={candidate.avatarUrl}
-                                size="md"
-                              />
-                              <div className="min-w-0">
-                                <p className="text-sm font-bold text-slate-900 truncate flex items-center gap-1.5">
-                                  <span>{candidate.name}</span>
-                                  {isLeader && (
-                                    <Award className="w-4 h-4 text-amber-600 shrink-0" />
-                                  )}
-                                </p>
-                                <p className="text-xs text-slate-500">
-                                  {candidate.preferredPosition} ·{' '}
-                                  <span className="font-mono tabular-nums">
-                                    {count} {count === 1 ? 'voto' : 'votos'} ({pct}%)
-                                  </span>
-                                </p>
-                              </div>
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <PlayerAvatar
+                              name={candidate.name}
+                              src={candidate.avatarUrl}
+                              size="md"
+                            />
+                            <div className="min-w-0">
+                              <p className="text-sm font-bold text-slate-900 truncate flex items-center gap-1.5">
+                                <span>{candidate.name}</span>
+                                {isLeader && (
+                                  <Award className="w-4 h-4 text-amber-600 shrink-0" />
+                                )}
+                              </p>
+                              <p className="text-xs text-slate-500">
+                                {candidate.preferredPosition} ·{' '}
+                                <span className="font-mono tabular-nums">
+                                  {count} {count === 1 ? 'voto' : 'votos'} ({pct}%)
+                                </span>
+                              </p>
                             </div>
                           </div>
 
@@ -937,10 +925,10 @@ export function PeladasView({
                               type="button"
                               disabled={busyAction === `vote-${candidate.id}`}
                               onClick={() => handleVote(candidate.id)}
-                              className={`min-h-[42px] w-full rounded-xl text-xs font-semibold transition-colors cursor-pointer ${
+                              className={`min-h-[42px] w-full rounded-xl text-xs font-semibold cursor-pointer ${
                                 isMyChoice
                                   ? 'bg-emerald-700 text-white'
-                                  : 'border border-slate-300 bg-white text-slate-800 hover:border-emerald-700 hover:text-emerald-700'
+                                  : 'border border-slate-300 bg-white text-slate-800'
                               }`}
                             >
                               {isMyChoice
@@ -960,9 +948,9 @@ export function PeladasView({
 
       {/* Modal: Agendar Nova Pelada */}
       {showCreateModal && isAdmin && (
-        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
-          <div className="w-full sm:max-w-lg bg-white rounded-t-3xl sm:rounded-2xl border border-slate-200 p-6 max-h-[92vh] overflow-y-auto">
-            <div className="flex items-center justify-between pb-4 border-b border-slate-200">
+        <div className="fixed inset-0 z-50 bg-black/60 flex items-end sm:items-center justify-center p-0 sm:p-4">
+          <div className="w-full sm:max-w-lg bg-white rounded-t-2xl sm:rounded-xl border border-slate-200 p-5 sm:p-6 max-h-[92vh] overflow-y-auto">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-200">
               <h2 className="text-lg font-display font-bold text-slate-900">
                 Agendar Nova Pelada
               </h2>
@@ -970,7 +958,7 @@ export function PeladasView({
                 type="button"
                 aria-label="Fechar"
                 onClick={() => setShowCreateModal(false)}
-                className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl text-slate-500 hover:bg-slate-100 cursor-pointer"
+                className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl text-slate-500 active:bg-slate-100 cursor-pointer"
               >
                 <X className="w-5 h-5" />
               </button>
@@ -986,11 +974,11 @@ export function PeladasView({
                   required
                   value={title}
                   onChange={(e) => setTitle(e.target.value)}
-                  className="w-full h-11 px-3 rounded-xl border border-slate-300 text-sm text-slate-900"
+                  className="w-full h-11 px-3 rounded-xl border border-slate-300 text-base sm:text-sm text-slate-900"
                 />
               </div>
 
-              <div className="grid grid-cols-2 gap-4">
+              <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">
                     Data
@@ -1002,7 +990,7 @@ export function PeladasView({
                       required
                       value={date}
                       onChange={(e) => setDate(e.target.value)}
-                      className="w-full h-11 pl-9 pr-3 rounded-xl border border-slate-300 text-sm text-slate-900"
+                      className="w-full h-11 pl-9 pr-3 rounded-xl border border-slate-300 text-base sm:text-sm text-slate-900"
                     />
                   </div>
                 </div>
@@ -1015,25 +1003,25 @@ export function PeladasView({
                     required
                     value={time}
                     onChange={(e) => setTime(e.target.value)}
-                    className="w-full h-11 px-3 rounded-xl border border-slate-300 text-sm text-slate-900"
+                    className="w-full h-11 px-3 rounded-xl border border-slate-300 text-base sm:text-sm text-slate-900"
                   />
                 </div>
               </div>
 
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Local / Quadra
+                  {sportCfg.venueLabel} / Local
                 </label>
                 <input
                   type="text"
                   required
                   value={location}
                   onChange={(e) => setLocation(e.target.value)}
-                  className="w-full h-11 px-3 rounded-xl border border-slate-300 text-sm text-slate-900"
+                  className="w-full h-11 px-3 rounded-xl border border-slate-300 text-base sm:text-sm text-slate-900"
                 />
               </div>
 
-              <div className="grid grid-cols-2 gap-4">
+              <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">
                     Quantidade de times
@@ -1041,7 +1029,7 @@ export function PeladasView({
                   <select
                     value={teamCount}
                     onChange={(e) => setTeamCount(Number(e.target.value))}
-                    className="w-full h-11 px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 cursor-pointer"
+                    className="w-full h-11 px-3 rounded-xl border border-slate-300 bg-white text-base sm:text-sm text-slate-900 cursor-pointer"
                   >
                     {[2, 3, 4, 5, 6].map((cnt) => (
                       <option key={cnt} value={cnt}>
@@ -1058,9 +1046,9 @@ export function PeladasView({
                   <select
                     value={playersPerTeam}
                     onChange={(e) => setPlayersPerTeam(Number(e.target.value))}
-                    className="w-full h-11 px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 cursor-pointer"
+                    className="w-full h-11 px-3 rounded-xl border border-slate-300 bg-white text-base sm:text-sm text-slate-900 cursor-pointer"
                   >
-                    {[3, 4, 5, 6, 7, 8, 9, 10].map((num) => (
+                    {[3, 4, 5, 6, 7, 8, 9, 10, 11].map((num) => (
                       <option key={num} value={num}>
                         {num} atletas
                       </option>
@@ -1071,17 +1059,11 @@ export function PeladasView({
 
               <p className="text-xs text-slate-600">
                 Capacidade prevista:{' '}
-                <span className="font-mono tabular-nums font-semibold text-slate-800">
-                  {teamCount * playersPerTeam} atletas
-                </span>{' '}
-                ({teamCount} times de {playersPerTeam}). Caso os confirmados não completem exatamente as vagas, o app ajusta a divisão automaticamente.
+                <strong className="font-mono">{teamCount * playersPerTeam}</strong>{' '}
+                atletas ({teamCount}×{playersPerTeam}). Confirmação até 1h antes do jogo.
               </p>
 
-              <p className="text-xs text-slate-600">
-                Os atletas deverão confirmar presença até 1h antes do horário marcado para participar do sorteio.
-              </p>
-
-              <div className="flex items-center justify-end gap-3 pt-2">
+              <div className="flex items-center justify-end gap-2 pt-2">
                 <button
                   type="button"
                   onClick={() => setShowCreateModal(false)}
@@ -1092,7 +1074,7 @@ export function PeladasView({
                 <button
                   type="submit"
                   disabled={busyAction === 'create'}
-                  className="min-h-[44px] px-5 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-sm font-semibold cursor-pointer"
+                  className="min-h-[44px] px-5 rounded-xl bg-emerald-700 active:bg-emerald-800 text-white text-sm font-semibold cursor-pointer"
                 >
                   {busyAction === 'create' ? 'Agendando...' : 'Agendar Jogo'}
                 </button>
@@ -1104,8 +1086,8 @@ export function PeladasView({
 
       {/* Modal: Cancelar Pelada (Admin) */}
       {showCancelModal && isAdmin && selectedPelada && (
-        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
-          <div className="w-full sm:max-w-md bg-white rounded-t-3xl sm:rounded-2xl border border-slate-200 p-6">
+        <div className="fixed inset-0 z-50 bg-black/60 flex items-end sm:items-center justify-center p-0 sm:p-4">
+          <div className="w-full sm:max-w-md bg-white rounded-t-2xl sm:rounded-xl border border-slate-200 p-5 sm:p-6">
             <div className="flex items-center justify-between pb-3 border-b border-slate-200">
               <h2 className="text-lg font-display font-bold text-slate-900">
                 Cancelar Pelada
@@ -1114,7 +1096,7 @@ export function PeladasView({
                 type="button"
                 aria-label="Fechar"
                 onClick={() => setShowCancelModal(false)}
-                className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl text-slate-500 hover:bg-slate-100 cursor-pointer"
+                className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl text-slate-500 active:bg-slate-100 cursor-pointer"
               >
                 <X className="w-5 h-5" />
               </button>
@@ -1122,20 +1104,20 @@ export function PeladasView({
 
             <form onSubmit={handleCancelSubmit} className="mt-4 space-y-4">
               <p className="text-sm text-slate-700">
-                Tem certeza que deseja cancelar <strong>{selectedPelada.title}</strong> ({formatDateBR(selectedPelada.date)})?
+                Cancelar <strong>{selectedPelada.title}</strong> ({formatDateBR(selectedPelada.date)})?
               </p>
 
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Motivo do cancelamento (opcional)
+                  Motivo (opcional)
                 </label>
                 <input
                   type="text"
                   maxLength={200}
-                  placeholder="ex: Manutenção na quadra / Feriado"
+                  placeholder="ex: Manutenção no local / Chuva"
                   value={cancelReason}
                   onChange={(e) => setCancelReason(e.target.value)}
-                  className="w-full h-11 px-3 rounded-xl border border-slate-300 text-sm text-slate-900"
+                  className="w-full h-11 px-3 rounded-xl border border-slate-300 text-base sm:text-sm text-slate-900"
                 />
               </div>
 
@@ -1150,7 +1132,7 @@ export function PeladasView({
                 <button
                   type="submit"
                   disabled={busyAction === 'cancel'}
-                  className="min-h-[44px] px-5 rounded-xl bg-red-600 hover:bg-red-700 text-white text-sm font-semibold cursor-pointer"
+                  className="min-h-[44px] px-5 rounded-xl bg-red-600 active:bg-red-700 text-white text-sm font-semibold cursor-pointer"
                 >
                   {busyAction === 'cancel' ? 'Cancelando...' : 'Confirmar Cancelamento'}
                 </button>

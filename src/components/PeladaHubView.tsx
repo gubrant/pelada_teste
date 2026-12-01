@@ -3,15 +3,14 @@ import {
   ArrowRight,
   Calendar,
   Check,
-  Copy,
-  Eye,
-  EyeOff,
-  KeyRound,
+  Clock,
+  Link2,
+  Lock,
   MapPin,
   Plus,
-  RefreshCw,
   Repeat,
   Shield,
+  Sliders,
   UserPlus,
   Users,
   Wallet,
@@ -19,40 +18,37 @@ import {
 } from 'lucide-react';
 import type {
   DominantFoot,
-  FutsalPosition,
   GroupSummary,
-  PendingUserSummary,
   PlayerProfile,
-  UserRole,
+  SkillRatings,
+  SportType,
 } from '../types';
-import { formatBRL, formatDateBR } from '../utils/api';
+import { formatBRL, formatDateBR, getPeladaShareUrl } from '../utils/api';
 import { WEEKDAY_NAMES } from '../utils/peladaTime';
-import { PendingApprovalsSection } from './PendingApprovalsSection';
-
-const POSITIONS: FutsalPosition[] = [
-  'Goleiro',
-  'Fixo',
-  'Ala Esquerdo',
-  'Ala Direito',
-  'Pivô',
-];
+import {
+  SPORT_CONFIGS,
+  SPORT_TYPES,
+  getSportConfig,
+} from '../utils/sportConfig';
 
 const FEET: DominantFoot[] = ['Destro', 'Canhoto', 'Ambidestro'];
-
-function generateSixDigitPin(): string {
-  const arr = new Uint32Array(1);
-  crypto.getRandomValues(arr);
-  return String(100000 + (arr[0] % 900000));
-}
 
 interface PeladaHubViewProps {
   currentUser: PlayerProfile;
   groups: GroupSummary[];
-  pendingUsers: PendingUserSummary[];
   onOpenGroup: (groupId: string) => void;
-  onJoinGroup: (groupId: string) => Promise<void>;
+  onRequestJoinGroup: (
+    groupId: string,
+    payload: {
+      preferredPosition: string;
+      dominantFoot: DominantFoot;
+      playStyle: string;
+      selfSkills: SkillRatings;
+    },
+  ) => Promise<void>;
   onCreateGroup: (payload: {
     name: string;
+    sportType: SportType;
     description: string;
     dayOfWeek: number;
     time: string;
@@ -60,224 +56,165 @@ interface PeladaHubViewProps {
     teamCount: number;
     playersPerTeam: number;
     autoSchedule: boolean;
+    actionPassword: string;
   }) => Promise<void>;
-  onCreateHubPlayer: (payload: Record<string, unknown>) => Promise<{
-    user: PlayerProfile;
-    addedGroupIds: string[];
-  }>;
-  onApprovePendingUser: (
-    userId: string,
-    groupIds: string[],
-    role: UserRole,
-  ) => Promise<void>;
-  onRejectPendingUser: (userId: string) => Promise<void>;
 }
 
 export function PeladaHubView({
   currentUser,
   groups,
-  pendingUsers,
   onOpenGroup,
-  onJoinGroup,
+  onRequestJoinGroup,
   onCreateGroup,
-  onCreateHubPlayer,
-  onApprovePendingUser,
-  onRejectPendingUser,
 }: PeladaHubViewProps) {
-  const [hubTab, setHubTab] = useState<'groups' | 'addPlayer'>('groups');
   const [showCreateModal, setShowCreateModal] = useState(false);
-  const [busyGroupId, setBusyGroupId] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [copiedGroupId, setCopiedGroupId] = useState<string | null>(null);
 
-  // Create new fixed pelada state
+  // Request join modal state
+  const [joinTargetGroup, setJoinTargetGroup] = useState<GroupSummary | null>(null);
+  const [joinPosition, setJoinPosition] = useState('');
+  const [joinFoot, setJoinFoot] = useState<DominantFoot>(
+    currentUser.dominantFoot || 'Destro',
+  );
+  const [joinPlayStyle, setJoinPlayStyle] = useState('');
+  const [joinSkills, setJoinSkills] = useState<SkillRatings>({
+    ...currentUser.selfSkills,
+  });
+  const [joining, setJoining] = useState(false);
+  const [joinError, setJoinError] = useState<string | null>(null);
+
+  // Create new pelada state
+  const [sportType, setSportType] = useState<SportType>('futsal');
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
-  const [dayOfWeek, setDayOfWeek] = useState(3); // Quarta-feira
+  const [dayOfWeek, setDayOfWeek] = useState(3);
   const [time, setTime] = useState('20:30');
   const [location, setLocation] = useState('');
   const [teamCount, setTeamCount] = useState(2);
   const [playersPerTeam, setPlayersPerTeam] = useState(5);
   const [autoSchedule, setAutoSchedule] = useState(true);
+  const [actionPassword, setActionPassword] = useState('');
 
-  const myGroups = groups.filter((g) => g.isMember);
-  const otherGroups = groups.filter((g) => !g.isMember);
-  const adminGroups = myGroups.filter((g) => g.myRole === 'admin');
+  const sportCfg = getSportConfig(sportType);
 
-  // Hub Add Peladeiro form state
-  const [playerName, setPlayerName] = useState('');
-  const [playerUsername, setPlayerUsername] = useState('');
-  const [playerUsernameEdited, setPlayerUsernameEdited] = useState(false);
-  const [playerPin, setPlayerPin] = useState('');
-  const [showPin, setShowPin] = useState(true);
-  const [playerPosition, setPlayerPosition] =
-    useState<FutsalPosition>('Ala Direito');
-  const [playerFoot, setPlayerFoot] = useState<DominantFoot>('Destro');
-  const [playerRole, setPlayerRole] = useState<UserRole>('player');
-  const [selectedGroupIds, setSelectedGroupIds] = useState<string[]>(() =>
-    adminGroups.slice(0, 1).map((g) => g.id),
-  );
-  const [savingPlayer, setSavingPlayer] = useState(false);
-  const [playerError, setPlayerError] = useState<string | null>(null);
-  const [createdPlayerInfo, setCreatedPlayerInfo] = useState<{
-    name: string;
-    username: string;
-    pin: string;
-    groupCount: number;
-  } | null>(null);
-  const [copiedCreds, setCopiedCreds] = useState(false);
+  function handleSelectSport(nextSport: SportType) {
+    setSportType(nextSport);
+    const cfg = getSportConfig(nextSport);
+    setPlayersPerTeam(cfg.defaultPlayersPerTeam);
+  }
 
-  async function handleJoin(groupId: string) {
-    setError(null);
-    setBusyGroupId(groupId);
+  function openJoinModal(group: GroupSummary) {
+    const cfg = getSportConfig(group.sportType);
+    setJoinTargetGroup(group);
+    setJoinPosition(
+      cfg.positions.includes(currentUser.preferredPosition)
+        ? currentUser.preferredPosition
+        : cfg.defaultPosition,
+    );
+    setJoinFoot(currentUser.dominantFoot || 'Destro');
+    setJoinPlayStyle(
+      cfg.playStyles.includes(currentUser.playStyle)
+        ? currentUser.playStyle
+        : cfg.defaultPlayStyle,
+    );
+    setJoinSkills({ ...currentUser.selfSkills });
+    setJoinError(null);
+  }
+
+  async function handleJoinSubmit(e: FormEvent) {
+    e.preventDefault();
+    if (!joinTargetGroup) return;
+    setJoinError(null);
+    setJoining(true);
     try {
-      await onJoinGroup(groupId);
+      await onRequestJoinGroup(joinTargetGroup.id, {
+        preferredPosition: joinPosition,
+        dominantFoot: joinFoot,
+        playStyle: joinPlayStyle,
+        selfSkills: joinSkills,
+      });
+      setJoinTargetGroup(null);
     } catch (err) {
-      setError(
-        err instanceof Error ? err.message : 'Não foi possível entrar na pelada.',
+      setJoinError(
+        err instanceof Error ? err.message : 'Erro ao solicitar inscrição.',
       );
     } finally {
-      setBusyGroupId(null);
+      setJoining(false);
+    }
+  }
+
+  async function handleCopyLink(groupId: string) {
+    const shareUrl = getPeladaShareUrl(groupId);
+    try {
+      await navigator.clipboard.writeText(shareUrl);
+      setCopiedGroupId(groupId);
+      window.setTimeout(() => {
+        setCopiedGroupId((curr) => (curr === groupId ? null : curr));
+      }, 2000);
+    } catch {
+      setCopiedGroupId(null);
     }
   }
 
   async function handleCreateSubmit(e: FormEvent) {
     e.preventDefault();
     setError(null);
+
     if (name.trim().length < 2) {
-      setError('Informe o nome da pelada fixa.');
+      setError('Informe o nome da pelada.');
       return;
     }
+
+    if (actionPassword.trim().length < 4) {
+      setError('Crie uma senha de alteração com pelo menos 4 caracteres.');
+      return;
+    }
+
     setCreating(true);
     try {
       await onCreateGroup({
         name: name.trim(),
+        sportType,
         description: description.trim(),
         dayOfWeek,
         time,
-        location: location.trim() || 'Quadra Principal',
+        location: location.trim() || sportCfg.venueLabel,
         teamCount,
         playersPerTeam,
         autoSchedule,
+        actionPassword: actionPassword.trim(),
       });
       setName('');
       setDescription('');
       setLocation('');
+      setActionPassword('');
       setShowCreateModal(false);
     } catch (err) {
       setError(
-        err instanceof Error ? err.message : 'Erro ao criar pelada fixa.',
+        err instanceof Error ? err.message : 'Erro ao criar pelada.',
       );
     } finally {
       setCreating(false);
     }
   }
 
-  function handlePlayerNameChange(value: string) {
-    setPlayerName(value);
-    if (!playerUsernameEdited) {
-      const suggested = value
-        .normalize('NFD')
-        .replace(/[\u0300-\u036f]/g, '')
-        .toLowerCase()
-        .trim()
-        .replace(/\s+/g, '.')
-        .replace(/[^a-z0-9._-]/g, '')
-        .slice(0, 24);
-      setPlayerUsername(suggested);
-    }
-  }
-
-  function toggleTargetGroup(gid: string) {
-    setSelectedGroupIds((prev) =>
-      prev.includes(gid) ? prev.filter((id) => id !== gid) : [...prev, gid],
-    );
-  }
-
-  async function handleCopyHubCreds(info: {
-    username: string;
-    pin: string;
-  }) {
-    const text = `Seu acesso ao QuadraLivre:\nLogin: ${info.username}\nSenha: ${info.pin}`;
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopiedCreds(true);
-      window.setTimeout(() => setCopiedCreds(false), 2500);
-    } catch {
-      setCopiedCreds(false);
-    }
-  }
-
-  async function handleCreateHubPlayerSubmit(e: FormEvent) {
-    e.preventDefault();
-    setPlayerError(null);
-    setCreatedPlayerInfo(null);
-
-    const cleanName = playerName.trim();
-    const cleanUsername = playerUsername.trim().toLowerCase();
-    const cleanPin = playerPin.trim();
-
-    if (cleanName.length < 2) {
-      setPlayerError('Informe o nome completo do peladeiro.');
-      return;
-    }
-    if (!/^[a-z0-9._-]{2,30}$/.test(cleanUsername)) {
-      setPlayerError(
-        'Login inválido. Use 2 a 30 caracteres (letras minúsculas, números, ponto ou underline).',
-      );
-      return;
-    }
-    if (!/^\d{6}$/.test(cleanPin)) {
-      setPlayerError('A senha deve conter exatamente 6 dígitos numéricos.');
-      return;
-    }
-
-    setSavingPlayer(true);
-    try {
-      const res = await onCreateHubPlayer({
-        name: cleanName,
-        username: cleanUsername,
-        pin: cleanPin,
-        preferredPosition: playerPosition,
-        dominantFoot: playerFoot,
-        role: playerRole,
-        groupIds: selectedGroupIds,
-      });
-
-      setCreatedPlayerInfo({
-        name: res.user.name,
-        username: res.user.username,
-        pin: cleanPin,
-        groupCount: res.addedGroupIds.length,
-      });
-
-      setPlayerName('');
-      setPlayerUsername('');
-      setPlayerUsernameEdited(false);
-      setPlayerPin('');
-      setPlayerRole('player');
-    } catch (err) {
-      setPlayerError(
-        err instanceof Error ? err.message : 'Erro ao cadastrar peladeiro.',
-      );
-    } finally {
-      setSavingPlayer(false);
-    }
-  }
+  const joinSportCfg = getSportConfig(joinTargetGroup?.sportType);
 
   return (
-    <div className="space-y-8">
+    <div className="space-y-5">
       {/* Header */}
-      <section className="bg-white border border-slate-200 rounded-2xl p-6 sm:p-8 flex flex-col md:flex-row md:items-center justify-between gap-5">
+      <section className="bg-white border border-slate-200 rounded-xl p-4 sm:p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
-          <p className="text-xs font-medium text-emerald-700">
-            Olá, {currentUser.name.split(' ')[0]} · @{currentUser.username}
+          <p className="text-xs font-semibold text-emerald-700">
+            Futsal · Futebol Society · Futebol de Campo
           </p>
-          <h1 className="text-2xl sm:text-3xl font-display font-bold text-slate-900 mt-1">
-            Peladas Fixas Existentes
+          <h1 className="text-xl sm:text-2xl font-display font-bold text-slate-900 mt-0.5">
+            Peladas Fixas
           </h1>
-          <p className="text-sm text-slate-600 mt-1 max-w-2xl">
-            Cada pelada fixa possui elenco, administradores, caixa financeiro, jogos, sorteio de times e votação independentes. Você pode entrar em uma pelada ou criar a sua própria e se tornar administrador dela.
+          <p className="text-xs sm:text-sm text-slate-600 mt-1 max-w-2xl">
+            Escolha uma pelada para solicitar sua inscrição ao dono/administrador, acompanhe suas aprovações ou crie sua própria pelada.
           </p>
         </div>
 
@@ -287,48 +224,12 @@ export function PeladaHubView({
             setError(null);
             setShowCreateModal(true);
           }}
-          className="min-h-[48px] px-5 py-3 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
+          className="min-h-[48px] w-full sm:w-auto px-5 rounded-xl bg-emerald-700 active:bg-emerald-800 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
         >
           <Plus className="w-4 h-4" />
-          <span>Criar Pelada Fixa</span>
+          <span>Criar Nova Pelada</span>
         </button>
       </section>
-
-      {/* Hub Tabs (when user is admin of at least one pelada) */}
-      {adminGroups.length > 0 && (
-        <div className="inline-flex items-center gap-1.5 p-1.5 bg-white border border-slate-200 rounded-2xl">
-          <button
-            type="button"
-            onClick={() => setHubTab('groups')}
-            className={`min-h-[42px] px-4 rounded-xl text-xs sm:text-sm font-semibold inline-flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-              hubTab === 'groups'
-                ? 'bg-emerald-700 text-white'
-                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
-            }`}
-          >
-            <Users className="w-4 h-4" />
-            <span>Peladas Fixas ({groups.length})</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setHubTab('addPlayer');
-              setPlayerError(null);
-              if (selectedGroupIds.length === 0 && adminGroups[0]) {
-                setSelectedGroupIds([adminGroups[0].id]);
-              }
-            }}
-            className={`min-h-[42px] px-4 rounded-xl text-xs sm:text-sm font-semibold inline-flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-              hubTab === 'addPlayer'
-                ? 'bg-emerald-700 text-white'
-                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
-            }`}
-          >
-            <UserPlus className="w-4 h-4" />
-            <span>Adicionar Peladeiro</span>
-          </button>
-        </div>
-      )}
 
       {error && (
         <div
@@ -339,490 +240,392 @@ export function PeladaHubView({
         </div>
       )}
 
-      {adminGroups.length > 0 && pendingUsers.length > 0 && (
-        <PendingApprovalsSection
-          pendingUsers={pendingUsers}
-          adminGroups={adminGroups}
-          onApprove={onApprovePendingUser}
-          onReject={onRejectPendingUser}
-        />
-      )}
+      {/* Lista de Peladas */}
+      <section className="space-y-3">
+        <h2 className="text-base sm:text-lg font-display font-bold text-slate-900">
+          Peladas Disponíveis ({groups.length})
+        </h2>
 
-      {hubTab === 'addPlayer' && adminGroups.length > 0 ? (
-        <section className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-7 max-w-3xl space-y-6">
-          <div>
-            <h2 className="text-xl font-display font-bold text-slate-900 flex items-center gap-2">
-              <KeyRound className="w-5 h-5 text-emerald-700" />
-              <span>Cadastrar Peladeiro (Login e Senha)</span>
-            </h2>
-            <p className="text-xs sm:text-sm text-slate-600 mt-1">
-              Crie o login e a senha de 6 dígitos do novo atleta e selecione em quais das suas peladas ele já entrará.
-            </p>
-          </div>
-
-          {playerError && (
-            <div
-              role="alert"
-              className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800"
-            >
-              {playerError}
-            </div>
-          )}
-
-          {createdPlayerInfo && (
-            <div className="rounded-2xl border border-emerald-200 bg-emerald-50 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div className="space-y-1">
-                <p className="text-sm font-display font-bold text-emerald-950 flex items-center gap-2">
-                  <Check className="w-4 h-4 text-emerald-700" />
-                  <span>{createdPlayerInfo.name} cadastrado(a)!</span>
-                </p>
-                <p className="text-xs text-emerald-900 font-mono tabular-nums">
-                  Login: <strong>{createdPlayerInfo.username}</strong> · Senha:{' '}
-                  <strong>{createdPlayerInfo.pin}</strong>
-                  {createdPlayerInfo.groupCount > 0 &&
-                    ` · Adicionado a ${createdPlayerInfo.groupCount} pelada(s)`}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => handleCopyHubCreds(createdPlayerInfo)}
-                className="min-h-[40px] px-3.5 rounded-xl bg-white border border-emerald-300 text-xs font-semibold text-emerald-900 hover:bg-emerald-100 inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
-              >
-                <Copy className="w-3.5 h-3.5" />
-                <span>{copiedCreds ? 'Copiado!' : 'Copiar acesso'}</span>
-              </button>
-            </div>
-          )}
-
-          <form onSubmit={handleCreateHubPlayerSubmit} className="space-y-5">
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Nome completo *
-                </label>
-                <input
-                  type="text"
-                  required
-                  placeholder="ex: Rafael Costa"
-                  value={playerName}
-                  onChange={(e) => handlePlayerNameChange(e.target.value)}
-                  className="w-full h-11 px-3.5 rounded-xl border border-slate-300 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-600"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Login de acesso *
-                </label>
-                <input
-                  type="text"
-                  required
-                  autoCapitalize="none"
-                  autoCorrect="off"
-                  placeholder="ex: rafael.costa"
-                  value={playerUsername}
-                  onChange={(e) => {
-                    setPlayerUsernameEdited(true);
-                    setPlayerUsername(
-                      e.target.value.toLowerCase().replace(/[^a-z0-9._-]/g, ''),
-                    );
-                  }}
-                  className="w-full h-11 px-3.5 rounded-xl border border-slate-300 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-600"
-                />
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-              <div>
-                <div className="flex items-center justify-between mb-1">
-                  <label className="block text-xs font-medium text-slate-700">
-                    Senha (6 dígitos) *
-                  </label>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setPlayerPin(generateSixDigitPin());
-                      setShowPin(true);
-                    }}
-                    className="text-[11px] font-semibold text-emerald-700 hover:text-emerald-800 inline-flex items-center gap-1 cursor-pointer"
-                  >
-                    <RefreshCw className="w-3 h-3" />
-                    <span>Gerar</span>
-                  </button>
-                </div>
-                <div className="relative">
-                  <input
-                    type={showPin ? 'text' : 'password'}
-                    inputMode="numeric"
-                    maxLength={6}
-                    required
-                    placeholder="123456"
-                    value={playerPin}
-                    onChange={(e) =>
-                      setPlayerPin(e.target.value.replace(/\D/g, '').slice(0, 6))
-                    }
-                    className="w-full h-11 pl-3.5 pr-11 rounded-xl border border-slate-300 text-sm font-mono tracking-widest text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-600"
-                  />
-                  <button
-                    type="button"
-                    aria-label={showPin ? 'Ocultar senha' : 'Mostrar senha'}
-                    onClick={() => setShowPin((v) => !v)}
-                    className="absolute right-1.5 top-1/2 -translate-y-1/2 min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 cursor-pointer"
-                  >
-                    {showPin ? (
-                      <EyeOff className="w-4 h-4" />
-                    ) : (
-                      <Eye className="w-4 h-4" />
-                    )}
-                  </button>
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Posição preferida
-                </label>
-                <select
-                  value={playerPosition}
-                  onChange={(e) =>
-                    setPlayerPosition(e.target.value as FutsalPosition)
-                  }
-                  className="w-full h-11 px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900"
-                >
-                  {POSITIONS.map((pos) => (
-                    <option key={pos} value={pos}>
-                      {pos}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Pé dominante
-                </label>
-                <select
-                  value={playerFoot}
-                  onChange={(e) =>
-                    setPlayerFoot(e.target.value as DominantFoot)
-                  }
-                  className="w-full h-11 px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900"
-                >
-                  {FEET.map((f) => (
-                    <option key={f} value={f}>
-                      {f}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            </div>
-
-            <div className="space-y-2.5 pt-2 border-t border-slate-100">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                <label className="text-xs font-semibold text-slate-800">
-                  Incluir nas suas peladas (como {playerRole === 'admin' ? 'Administrador' : 'Peladeiro'})
-                </label>
-                <select
-                  aria-label="Papel nas peladas selecionadas"
-                  value={playerRole}
-                  onChange={(e) => setPlayerRole(e.target.value as UserRole)}
-                  className="h-9 px-3 rounded-lg border border-slate-300 bg-white text-xs font-medium text-slate-800"
-                >
-                  <option value="player">Entrar como Peladeiro</option>
-                  <option value="admin">Entrar como Administrador</option>
-                </select>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                {adminGroups.map((grp) => {
-                  const checked = selectedGroupIds.includes(grp.id);
-                  return (
-                    <label
-                      key={grp.id}
-                      className={`flex items-center gap-3 p-3 rounded-xl border cursor-pointer transition-colors ${
-                        checked
-                          ? 'border-emerald-600 bg-emerald-50/70'
-                          : 'border-slate-200 hover:bg-slate-50'
-                      }`}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={() => toggleTargetGroup(grp.id)}
-                        className="w-4 h-4 accent-emerald-700"
-                      />
-                      <div className="min-w-0">
-                        <p className="text-sm font-semibold text-slate-900 truncate">
-                          {grp.name}
-                        </p>
-                        <p className="text-[11px] text-slate-500">
-                          {WEEKDAY_NAMES[grp.dayOfWeek]} · {grp.time}
-                        </p>
-                      </div>
-                    </label>
-                  );
-                })}
-              </div>
-            </div>
-
-            <div className="flex justify-end pt-2">
-              <button
-                type="submit"
-                disabled={savingPlayer}
-                className="min-h-[48px] w-full sm:w-auto px-6 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
-              >
-                <UserPlus className="w-4 h-4" />
-                <span>
-                  {savingPlayer
-                    ? 'Cadastrando...'
-                    : 'Cadastrar Peladeiro com Login e Senha'}
-                </span>
-              </button>
-            </div>
-          </form>
-        </section>
-      ) : (
-        <>
-          {/* Minhas Peladas Fixas */}
-          <section className="space-y-4">
-            <div className="flex items-center justify-between">
-              <div>
-                <h2 className="text-lg font-display font-bold text-slate-900">
-                  Minhas Peladas ({myGroups.length})
-                </h2>
-                <p className="text-xs text-slate-500">
-                  Peladas em que você participa como peladeiro ou administrador
-                </p>
-              </div>
-            </div>
-
-        {myGroups.length === 0 ? (
-          <div className="bg-white border border-slate-200 rounded-2xl p-8 text-center space-y-3">
-            <p className="text-sm text-slate-600">
-              Você ainda não participa de nenhuma pelada fixa.
+        {groups.length === 0 ? (
+          <div className="bg-white border border-slate-200 rounded-xl p-8 text-center space-y-2">
+            <p className="text-sm text-slate-700 font-medium">
+              Nenhuma pelada cadastrada ainda.
             </p>
             <p className="text-xs text-slate-500">
-              Crie uma nova pelada fixa agora mesmo para ser o administrador dela ou entre em uma pelada existente abaixo.
+              Toque em &ldquo;Criar Nova Pelada&rdquo; para começar.
             </p>
           </div>
         ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {myGroups.map((group) => (
-              <div
-                key={group.id}
-                className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 flex flex-col justify-between gap-4 hover:border-emerald-600 transition-colors"
-              >
-                <div className="space-y-2.5">
-                  <div className="flex flex-wrap items-center gap-2 text-xs font-medium">
-                    <span
-                      className={
-                        group.myRole === 'admin'
-                          ? 'text-emerald-700 font-semibold inline-flex items-center gap-1'
-                          : 'text-slate-600'
-                      }
-                    >
-                      {group.myRole === 'admin' && <Shield className="w-3.5 h-3.5" />}
-                      {group.myRole === 'admin' ? 'Administrador' : 'Peladeiro'}
-                    </span>
-                    <span aria-hidden="true" className="text-slate-300">
-                      ·
-                    </span>
-                    <span className="text-slate-600">
-                      Toda {WEEKDAY_NAMES[group.dayOfWeek] || 'semana'} às{' '}
-                      <span className="font-mono tabular-nums">{group.time}</span>
-                    </span>
-                    {group.autoSchedule && (
-                      <>
-                        <span aria-hidden="true" className="text-slate-300">
-                          ·
-                        </span>
-                        <span className="text-slate-500 inline-flex items-center gap-1">
-                          <Repeat className="w-3 h-3" />
-                          Fixa semanal
-                        </span>
-                      </>
-                    )}
-                  </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 sm:gap-4">
+            {groups.map((group) => {
+              const isCopied = copiedGroupId === group.id;
+              const cfg = getSportConfig(group.sportType);
+              const isApproved = group.myApprovalStatus === 'approved';
+              const isPending = group.myApprovalStatus === 'pending';
 
-                  <div>
-                    <h3 className="text-xl font-display font-bold text-slate-900">
-                      {group.name}
-                    </h3>
-                    {group.description && (
-                      <p className="text-xs text-slate-600 mt-1 line-clamp-2">
-                        {group.description}
-                      </p>
-                    )}
-                  </div>
-
-                  <div className="pt-1 space-y-1.5 text-xs text-slate-600">
-                    <p className="flex items-center gap-1.5">
-                      <MapPin className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                      <span className="truncate">{group.location}</span>
-                    </p>
-                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono tabular-nums">
-                      <span className="inline-flex items-center gap-1.5">
-                        <Users className="w-3.5 h-3.5 text-slate-400" />
-                        {group.memberCount} peladeiros · {group.teamCount}×{group.playersPerTeam}
+              return (
+                <div
+                  key={group.id}
+                  className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 flex flex-col justify-between gap-3.5"
+                >
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap items-center gap-1.5 text-xs font-medium text-slate-600">
+                      <span className="font-semibold text-emerald-700">
+                        {cfg.label}
                       </span>
-                      {group.balance !== undefined && (
-                        <span className="inline-flex items-center gap-1.5">
-                          <Wallet className="w-3.5 h-3.5 text-emerald-700" />
-                          Caixa: {formatBRL(group.balance)}
-                        </span>
+                      <span aria-hidden="true">·</span>
+                      <span>
+                        {WEEKDAY_NAMES[group.dayOfWeek] || 'Semanal'} às{' '}
+                        <span className="font-mono tabular-nums">{group.time}</span>
+                      </span>
+                      {group.autoSchedule && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="inline-flex items-center gap-1 text-slate-500">
+                            <Repeat className="w-3 h-3" />
+                            Fixa
+                          </span>
+                        </>
+                      )}
+                      {isApproved && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="text-emerald-700 font-semibold inline-flex items-center gap-1">
+                            <Shield className="w-3.5 h-3.5" />
+                            {group.myRole === 'owner'
+                              ? 'Dono'
+                              : group.myRole === 'admin'
+                                ? 'Admin'
+                                : 'Inscrito'}
+                          </span>
+                        </>
+                      )}
+                      {isPending && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="text-amber-700 font-semibold inline-flex items-center gap-1">
+                            <Clock className="w-3.5 h-3.5" />
+                            Aguardando aprovação
+                          </span>
+                        </>
                       )}
                     </div>
-                    {group.nextMatchDate && (
-                      <p className="inline-flex items-center gap-1.5 text-slate-500">
-                        <Calendar className="w-3.5 h-3.5 text-slate-400" />
-                        <span>
-                          Próximo jogo: {formatDateBR(group.nextMatchDate)} às {group.nextMatchTime}
-                        </span>
+
+                    <div>
+                      <h3 className="text-lg sm:text-xl font-display font-bold text-slate-900">
+                        {group.name}
+                      </h3>
+                      {group.description && (
+                        <p className="text-xs text-slate-600 mt-0.5 line-clamp-2">
+                          {group.description}
+                        </p>
+                      )}
+                    </div>
+
+                    <div className="space-y-1 text-xs text-slate-600">
+                      <p className="flex items-center gap-1.5">
+                        <MapPin className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                        <span className="truncate">{group.location}</span>
                       </p>
+                      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono tabular-nums">
+                        <span className="inline-flex items-center gap-1.5">
+                          <Users className="w-3.5 h-3.5 text-slate-400" />
+                          {group.memberCount} ativos · {group.teamCount}×{group.playersPerTeam}
+                        </span>
+                        {group.balance !== undefined && (
+                          <span className="inline-flex items-center gap-1.5">
+                            <Wallet className="w-3.5 h-3.5 text-emerald-700" />
+                            {formatBRL(group.balance)}
+                          </span>
+                        )}
+                      </div>
+                      {group.nextMatchDate && (
+                        <p className="inline-flex items-center gap-1.5 text-slate-500">
+                          <Calendar className="w-3.5 h-3.5 text-slate-400" />
+                          <span>
+                            Próximo: {formatDateBR(group.nextMatchDate)} às {group.nextMatchTime}
+                          </span>
+                        </p>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {!isApproved && !isPending && (
+                      <button
+                        type="button"
+                        onClick={() => openJoinModal(group)}
+                        className="flex-1 min-h-[44px] px-4 rounded-xl bg-emerald-700 active:bg-emerald-800 text-white text-sm font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                      >
+                        <UserPlus className="w-4 h-4" />
+                        <span>Solicitar Inscrição</span>
+                      </button>
                     )}
+
+                    <button
+                      type="button"
+                      onClick={() => onOpenGroup(group.id)}
+                      className={`${
+                        isApproved || isPending ? 'flex-1' : ''
+                      } min-h-[44px] px-4 rounded-xl bg-slate-900 active:bg-slate-800 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer`}
+                    >
+                      <span>Abrir Pelada</span>
+                      <ArrowRight className="w-4 h-4" />
+                    </button>
+
+                    <button
+                      type="button"
+                      title="Copiar link direto da pelada"
+                      onClick={() => handleCopyLink(group.id)}
+                      className="min-h-[44px] px-3.5 rounded-xl border border-slate-300 bg-white active:bg-slate-100 text-xs font-semibold text-slate-800 inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      {isCopied ? (
+                        <Check className="w-4 h-4 text-emerald-700" />
+                      ) : (
+                        <Link2 className="w-4 h-4 text-emerald-700" />
+                      )}
+                      <span>{isCopied ? 'Copiado' : 'Link'}</span>
+                    </button>
                   </div>
                 </div>
-
-                <button
-                  type="button"
-                  onClick={() => onOpenGroup(group.id)}
-                  className="min-h-[44px] w-full px-4 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
-                >
-                  <span>Abrir Pelada</span>
-                  <ArrowRight className="w-4 h-4" />
-                </button>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </section>
 
-      {/* Outras Peladas Fixas Existentes */}
-      {otherGroups.length > 0 && (
-        <section className="space-y-4">
-          <div>
-            <h2 className="text-lg font-display font-bold text-slate-900">
-              Outras Peladas Fixas ({otherGroups.length})
-            </h2>
-            <p className="text-xs text-slate-500">
-              Peladas cadastradas na plataforma disponíveis para participar
-            </p>
-          </div>
-
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {otherGroups.map((group) => (
-              <div
-                key={group.id}
-                className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 flex flex-col justify-between gap-4"
-              >
-                <div className="space-y-2">
-                  <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
-                    <span>
-                      Toda {WEEKDAY_NAMES[group.dayOfWeek] || 'semana'} ·{' '}
-                      <span className="font-mono tabular-nums">{group.time}</span>
-                    </span>
-                    <span aria-hidden="true">·</span>
-                    <span>Organizador: {group.creatorName.split(' ')[0]}</span>
-                  </div>
-
-                  <h3 className="text-lg font-display font-bold text-slate-900">
-                    {group.name}
-                  </h3>
-
-                  {group.description && (
-                    <p className="text-xs text-slate-600 line-clamp-2">
-                      {group.description}
-                    </p>
-                  )}
-
-                  <div className="space-y-1 text-xs text-slate-600 pt-1">
-                    <p className="flex items-center gap-1.5">
-                      <MapPin className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                      <span className="truncate">{group.location}</span>
-                    </p>
-                    <p className="flex items-center gap-1.5 font-mono tabular-nums">
-                      <Users className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                      <span>
-                        {group.memberCount} peladeiros · {group.teamCount} times de{' '}
-                        {group.playersPerTeam}
-                      </span>
-                    </p>
-                  </div>
-                </div>
-
-                <button
-                  type="button"
-                  disabled={busyGroupId === group.id}
-                  onClick={() => handleJoin(group.id)}
-                  className="min-h-[44px] w-full px-4 rounded-xl border border-emerald-700 text-emerald-800 hover:bg-emerald-50 text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer disabled:opacity-60"
-                >
-                  <span>
-                    {busyGroupId === group.id
-                      ? 'Entrando...'
-                      : 'Participar desta Pelada'}
-                  </span>
-                </button>
-              </div>
-            ))}
-          </div>
-        </section>
-      )}
-        </>
-      )}
-
-      {/* Modal: Criar Nova Pelada Fixa */}
-      {showCreateModal && (
-        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
-          <div className="w-full sm:max-w-lg bg-white rounded-t-3xl sm:rounded-2xl border border-slate-200 p-6 max-h-[92vh] overflow-y-auto">
-            <div className="flex items-center justify-between pb-4 border-b border-slate-200">
+      {/* Modal: Solicitar Inscrição na Pelada */}
+      {joinTargetGroup && (
+        <div className="fixed inset-0 z-50 bg-black/60 flex items-end sm:items-center justify-center p-0 sm:p-4">
+          <div className="w-full sm:max-w-lg bg-white rounded-t-2xl sm:rounded-xl border border-slate-200 p-5 sm:p-6 max-h-[92vh] overflow-y-auto space-y-4">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-200">
               <div>
                 <h2 className="text-lg font-display font-bold text-slate-900">
-                  Criar Nova Pelada Fixa
+                  Solicitar Inscrição · {joinTargetGroup.name}
                 </h2>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Você será automaticamente o Administrador desta pelada.
+                  Sua ficha será enviada para aprovação do dono ou administrador ({joinSportCfg.shortLabel}).
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Fechar"
+                onClick={() => setJoinTargetGroup(null)}
+                className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl text-slate-500 active:bg-slate-100 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleJoinSubmit} className="space-y-4">
+              <div className="rounded-xl bg-slate-50 border border-slate-200 px-3.5 py-2.5 text-xs text-slate-700">
+                Solicitando como <strong>{currentUser.name}</strong> (ficha completa já vinculada). Ajuste suas características para esta modalidade:
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Posição ({joinSportCfg.shortLabel})
+                  </label>
+                  <select
+                    value={joinPosition}
+                    onChange={(e) => setJoinPosition(e.target.value)}
+                    className="w-full h-11 px-3 rounded-xl border border-slate-300 bg-white text-base sm:text-sm text-slate-900"
+                  >
+                    {joinSportCfg.positions.map((pos) => (
+                      <option key={pos} value={pos}>
+                        {pos}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Pé dominante
+                  </label>
+                  <select
+                    value={joinFoot}
+                    onChange={(e) => setJoinFoot(e.target.value as DominantFoot)}
+                    className="w-full h-11 px-3 rounded-xl border border-slate-300 bg-white text-base sm:text-sm text-slate-900"
+                  >
+                    {FEET.map((f) => (
+                      <option key={f} value={f}>
+                        {f}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Estilo de jogo ({joinSportCfg.shortLabel})
+                </label>
+                <select
+                  value={joinPlayStyle}
+                  onChange={(e) => setJoinPlayStyle(e.target.value)}
+                  className="w-full h-11 px-3 rounded-xl border border-slate-300 bg-white text-base sm:text-sm text-slate-900"
+                >
+                  {joinSportCfg.playStyles.map((ps) => (
+                    <option key={ps} value={ps}>
+                      {ps}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="space-y-2 pt-2 border-t border-slate-200">
+                <p className="text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5">
+                  <Sliders className="w-3.5 h-3.5 text-emerald-700" />
+                  <span>Autoavaliação para {joinSportCfg.label} (1 a 10):</span>
+                </p>
+                {(
+                  Object.keys(joinSportCfg.skillLabels) as (keyof SkillRatings)[]
+                ).map((key) => (
+                  <div key={key} className="flex items-center justify-between gap-3">
+                    <label className="text-xs text-slate-700 flex-1">
+                      {joinSportCfg.skillLabels[key]}
+                    </label>
+                    <input
+                      type="range"
+                      min={1}
+                      max={10}
+                      step={1}
+                      value={joinSkills[key]}
+                      onChange={(e) =>
+                        setJoinSkills((prev) => ({
+                          ...prev,
+                          [key]: Number(e.target.value),
+                        }))
+                      }
+                      className="w-28 accent-emerald-700"
+                    />
+                    <span className="w-6 text-right font-mono tabular-nums text-xs font-bold text-slate-900">
+                      {joinSkills[key]}
+                    </span>
+                  </div>
+                ))}
+              </div>
+
+              {joinError && (
+                <div className="rounded-xl border border-red-200 bg-red-50 px-3 py-2.5 text-xs text-red-800">
+                  {joinError}
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setJoinTargetGroup(null)}
+                  className="min-h-[44px] px-4 rounded-xl border border-slate-200 text-sm font-medium text-slate-700 cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={joining}
+                  className="min-h-[44px] px-5 rounded-xl bg-emerald-700 active:bg-emerald-800 text-white text-sm font-semibold cursor-pointer disabled:opacity-60"
+                >
+                  {joining ? 'Enviando...' : 'Enviar Solicitação'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Criar Nova Pelada */}
+      {showCreateModal && (
+        <div className="fixed inset-0 z-50 bg-black/60 flex items-end sm:items-center justify-center p-0 sm:p-4">
+          <div className="w-full sm:max-w-lg bg-white rounded-t-2xl sm:rounded-xl border border-slate-200 p-5 sm:p-6 max-h-[92vh] overflow-y-auto">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-200">
+              <div>
+                <h2 className="text-lg font-display font-bold text-slate-900">
+                  Criar Nova Pelada
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Você ({currentUser.name}) será o dono e definirá a senha para alterações.
                 </p>
               </div>
               <button
                 type="button"
                 aria-label="Fechar"
                 onClick={() => setShowCreateModal(false)}
-                className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl text-slate-500 hover:bg-slate-100 cursor-pointer"
+                className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl text-slate-500 active:bg-slate-100 cursor-pointer"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
             <form onSubmit={handleCreateSubmit} className="mt-4 space-y-4">
+              {/* Tipo de Jogo */}
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  Modalidade da pelada *
+                </label>
+                <div className="grid grid-cols-3 gap-2">
+                  {SPORT_TYPES.map((st) => {
+                    const cfg = SPORT_CONFIGS[st];
+                    const selected = sportType === st;
+                    return (
+                      <button
+                        key={st}
+                        type="button"
+                        onClick={() => handleSelectSport(st)}
+                        className={`min-h-[44px] px-2 rounded-xl border text-xs sm:text-sm font-semibold cursor-pointer ${
+                          selected
+                            ? 'bg-emerald-700 border-emerald-700 text-white'
+                            : 'bg-white border-slate-300 text-slate-700'
+                        }`}
+                      >
+                        {cfg.shortLabel}
+                      </button>
+                    );
+                  })}
+                </div>
+                <p className="text-[11px] text-slate-500 mt-1">
+                  Define posições e critérios de avaliação dos atletas ({sportCfg.positions.slice(0, 4).join(', ')}...).
+                </p>
+              </div>
+
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Nome da pelada fixa
+                  Nome da pelada *
                 </label>
                 <input
                   type="text"
                   required
-                  placeholder="ex: Pelada de Sábado · Clube Pinheiros"
+                  placeholder={`ex: ${sportCfg.shortLabel} de Quarta · Amigos`}
                   value={name}
                   onChange={(e) => setName(e.target.value)}
-                  className="w-full h-11 px-3 rounded-xl border border-slate-300 text-sm text-slate-900"
+                  className="w-full h-11 px-3 rounded-xl border border-slate-300 text-base sm:text-sm text-slate-900"
                 />
               </div>
 
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Descrição curta (opcional)
+                  Senha de alterações (atletas e caixa) *
                 </label>
-                <input
-                  type="text"
-                  maxLength={200}
-                  placeholder="ex: Futsal semanal da turma, nível intermediário"
-                  value={description}
-                  onChange={(e) => setDescription(e.target.value)}
-                  className="w-full h-11 px-3 rounded-xl border border-slate-300 text-sm text-slate-900"
-                />
+                <div className="relative">
+                  <Lock className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="password"
+                    required
+                    minLength={4}
+                    autoComplete="new-password"
+                    placeholder="Mínimo 4 caracteres"
+                    value={actionPassword}
+                    onChange={(e) => setActionPassword(e.target.value)}
+                    className="w-full h-11 pl-9 pr-3 rounded-xl border border-slate-300 text-base sm:text-sm text-slate-900"
+                  />
+                </div>
+                <p className="text-[11px] text-slate-500 mt-1">
+                  Será exigida sempre ao adicionar/aprovar atletas ou alterar o financeiro.
+                </p>
               </div>
 
-              <div className="grid grid-cols-2 gap-4">
+              <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">
                     Dia da semana
@@ -830,7 +633,7 @@ export function PeladaHubView({
                   <select
                     value={dayOfWeek}
                     onChange={(e) => setDayOfWeek(Number(e.target.value))}
-                    className="w-full h-11 px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900"
+                    className="w-full h-11 px-3 rounded-xl border border-slate-300 bg-white text-base sm:text-sm text-slate-900"
                   >
                     {WEEKDAY_NAMES.map((label, idx) => (
                       <option key={label} value={idx}>
@@ -849,34 +652,34 @@ export function PeladaHubView({
                     required
                     value={time}
                     onChange={(e) => setTime(e.target.value)}
-                    className="w-full h-11 px-3 rounded-xl border border-slate-300 text-sm text-slate-900"
+                    className="w-full h-11 px-3 rounded-xl border border-slate-300 text-base sm:text-sm text-slate-900"
                   />
                 </div>
               </div>
 
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Local / Quadra
+                  {sportCfg.venueLabel} / Local *
                 </label>
                 <input
                   type="text"
                   required
-                  placeholder="ex: Quadra Coberta Arena Sul"
+                  placeholder={sportCfg.venuePlaceholder}
                   value={location}
                   onChange={(e) => setLocation(e.target.value)}
-                  className="w-full h-11 px-3 rounded-xl border border-slate-300 text-sm text-slate-900"
+                  className="w-full h-11 px-3 rounded-xl border border-slate-300 text-base sm:text-sm text-slate-900"
                 />
               </div>
 
-              <div className="grid grid-cols-2 gap-4">
+              <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Quantidade de times
+                    Qtd. de times
                   </label>
                   <select
                     value={teamCount}
                     onChange={(e) => setTeamCount(Number(e.target.value))}
-                    className="w-full h-11 px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900"
+                    className="w-full h-11 px-3 rounded-xl border border-slate-300 bg-white text-base sm:text-sm text-slate-900"
                   >
                     {[2, 3, 4, 5, 6].map((cnt) => (
                       <option key={cnt} value={cnt}>
@@ -893,9 +696,9 @@ export function PeladaHubView({
                   <select
                     value={playersPerTeam}
                     onChange={(e) => setPlayersPerTeam(Number(e.target.value))}
-                    className="w-full h-11 px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900"
+                    className="w-full h-11 px-3 rounded-xl border border-slate-300 bg-white text-base sm:text-sm text-slate-900"
                   >
-                    {[3, 4, 5, 6, 7, 8, 9, 10].map((num) => (
+                    {[3, 4, 5, 6, 7, 8, 9, 10, 11].map((num) => (
                       <option key={num} value={num}>
                         {num} atletas
                       </option>
@@ -904,31 +707,42 @@ export function PeladaHubView({
                 </div>
               </div>
 
-              <label className="flex items-start gap-3 p-3.5 rounded-xl border border-slate-200 bg-slate-50 cursor-pointer">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Descrição curta (opcional)
+                </label>
+                <input
+                  type="text"
+                  maxLength={200}
+                  placeholder="Regras rápidas, nível da turma..."
+                  value={description}
+                  onChange={(e) => setDescription(e.target.value)}
+                  className="w-full h-11 px-3 rounded-xl border border-slate-300 text-base sm:text-sm text-slate-900"
+                />
+              </div>
+
+              <label className="flex items-start gap-3 p-3 rounded-xl border border-slate-200 bg-slate-50 cursor-pointer">
                 <input
                   type="checkbox"
                   checked={autoSchedule}
                   onChange={(e) => setAutoSchedule(e.target.checked)}
                   className="mt-0.5 w-4 h-4 accent-emerald-700"
                 />
-                <div>
-                  <p className="text-sm font-semibold text-slate-900">
-                    Agendar partidas automaticamente toda semana
-                  </p>
-                  <p className="text-xs text-slate-600 mt-0.5">
-                    O app cria a próxima partida no dia e horário fixos com confirmação até 1h antes do jogo.
-                  </p>
-                </div>
+                <span className="text-xs text-slate-700">
+                  <strong className="text-slate-900 block">
+                    Agendar automaticamente toda semana
+                  </strong>
+                  Cria a próxima partida no dia e horário fixos (presença até 1h antes).
+                </span>
               </label>
 
-              <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs text-emerald-900 flex items-start gap-2">
-                <Shield className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
-                <p>
-                  Ao criar esta pelada fixa, você se torna Administrador dela, podendo cadastrar/adicionar peladeiros, controlar o caixa e eleger outros administradores.
-                </p>
-              </div>
+              {error && (
+                <div className="rounded-xl border border-red-200 bg-red-50 px-3 py-2.5 text-xs text-red-800">
+                  {error}
+                </div>
+              )}
 
-              <div className="flex items-center justify-end gap-3 pt-2">
+              <div className="flex items-center justify-end gap-2 pt-2">
                 <button
                   type="button"
                   onClick={() => setShowCreateModal(false)}
@@ -939,9 +753,9 @@ export function PeladaHubView({
                 <button
                   type="submit"
                   disabled={creating}
-                  className="min-h-[44px] px-5 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-sm font-semibold cursor-pointer disabled:opacity-60"
+                  className="min-h-[44px] px-5 rounded-xl bg-emerald-700 active:bg-emerald-800 text-white text-sm font-semibold cursor-pointer disabled:opacity-60"
                 >
-                  {creating ? 'Criando...' : 'Criar Pelada Fixa'}
+                  {creating ? 'Criando...' : 'Criar Pelada'}
                 </button>
               </div>
             </form>

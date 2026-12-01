@@ -1,22 +1,28 @@
 export class ApiError extends Error {
   status: number;
-  constructor(message: string, status: number) {
+  code?: string;
+  constructor(message: string, status: number, code?: string) {
     super(message);
     this.status = status;
+    this.code = code;
   }
 }
 
 export async function apiFetch<T>(
   path: string,
   options: RequestInit = {},
-  token?: string | null,
+  authToken?: string | null,
+  actionPassword?: string,
 ): Promise<T> {
   const headers = new Headers(options.headers || {});
   if (!headers.has('Content-Type') && options.body) {
     headers.set('Content-Type', 'application/json');
   }
-  if (token) {
-    headers.set('Authorization', `Bearer ${token}`);
+  if (authToken) {
+    headers.set('Authorization', `Bearer ${authToken}`);
+  }
+  if (actionPassword) {
+    headers.set('X-Action-Password', actionPassword);
   }
 
   const res = await fetch(path, {
@@ -39,10 +45,16 @@ export async function apiFetch<T>(
       typeof data.error === 'string'
         ? data.error
         : `Erro na requisição (${res.status}).`;
-    throw new ApiError(message, res.status);
+    const code = typeof data.code === 'string' ? data.code : undefined;
+    throw new ApiError(message, res.status, code);
   }
 
   return data as T;
+}
+
+export function getPeladaShareUrl(groupId: string): string {
+  if (typeof window === 'undefined') return `/?pelada=${encodeURIComponent(groupId)}`;
+  return `${window.location.origin}/?pelada=${encodeURIComponent(groupId)}`;
 }
 
 export function formatBRL(value: number): string {
